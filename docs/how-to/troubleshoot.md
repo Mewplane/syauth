@@ -30,9 +30,13 @@ adb logcat -s syauth.bg.persistent
 
 Look for `descriptor write status=0` for CCCD UUID `00002902-0000-1000-8000-00805f9b34fb` on Android and `phone subscribed` on the desktop. The daemon's `last_connect_ms_ago` is based on challenge activity and does not prove that CCCD is ready.
 
-Check Android notification permission, companion association, battery-optimization exclusion, Bluetooth state, and manufacturer background restrictions. Allow the stored client to reconnect after a radio cycle. A temporary disconnect should not require new pairing.
+Check Android notification permission, companion association, battery-optimization exclusion, Bluetooth state, and manufacturer background restrictions. The home screen warns while battery optimization applies to syauth; tap **Allow background use** to turn it off. Allow the stored client to reconnect after a radio cycle. A temporary disconnect should not require new pairing.
 
 The current desktop keeps its GATT application registered when a notification session closes; `notification session closed; awaiting re-subscribe` is the expected recovery message. A build that repeatedly logs `rebuilding GATT application` is using the older recovery path. Update both sides before comparing behavior.
+
+## The device picker stays empty
+
+Android's companion-device picker finds the desktop only while Location is on. The scan starts, but returns nothing with Location off. Turn Location on, keep the desktop pairing window open, and tap **Pair with computer** again. The app warns about this before it opens the picker. You can turn Location off after pairing.
 
 ## Pairing fails while reading the host key
 
@@ -42,7 +46,7 @@ If codes differ, cancel. If a picker shows stale entries, inspect the phone's co
 
 ## The biometric prompt fails
 
-The active approval path requires `BIOMETRIC_STRONG`, with no device-PIN fallback. Confirm Android API 33 or later, a supported Ed25519 Keystore, and an enrolled strong biometric. Re-enrollment or changes to secure device settings can invalidate a key; re-pair if the stored alias no longer works.
+The active approval path requires `BIOMETRIC_STRONG`, with no device-PIN fallback. Confirm Android API 33 or later, a supported Ed25519 Keystore, and an enrolled strong biometric. Re-enrollment or changes to secure device settings can invalidate a key; re-pair if the stored alias no longer works. Restoring the app's data from a backup restores the bond file but not its Keystore key. The home screen warns when the key is gone. Pair again, then [revoke](pair-and-revoke.md) the old bond on the computer.
 
 StrongBox support for Ed25519 varies. The app retries using Android Keystore without StrongBox when that request is unsupported. This does not make every Android device compatible.
 
