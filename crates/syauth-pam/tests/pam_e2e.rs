@@ -39,8 +39,12 @@ use pam_syauth::{
     },
     config::Config,
     entry,
+    request::AuthRequest,
 };
-use syauth_core::{Bond, BondStatus, BondStore, SIGNATURE_LEN, peer_id_from_pubkey};
+use syauth_core::{
+    Bond, BondStatus, BondStore, Frame, SYAUTH_WIRE_VERSION_V1, SigningKey, TAG_LEN, TrustedKey, peer_id_from_pubkey, save_trusted,
+    sign_frame,
+};
 use syauth_presenced::{
     OUTCOME_REASON_BAD_SIGNATURE, OUTCOME_REASON_BUSY, OUTCOME_REASON_DENIED, OUTCOME_REASON_OK, OUTCOME_REASON_REPLAY,
     OUTCOME_REASON_RESPONSE_TIMEOUT, OUTCOME_REASON_TRANSPORT_ERROR, OUTCOME_REASON_UNKNOWN_PEER, Request, Response, read_frame_blocking,
@@ -68,8 +72,8 @@ impl MockDaemon {
             if let Ok((mut stream, _addr)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                if let Ok(_req) = read_frame_blocking::<_, Request>(&mut stream) {
-                    let signature = if include_signature { Some(vec![0xAA; SIGNATURE_LEN]) } else { None };
+                if let Ok(req) = read_frame_blocking::<_, Request>(&mut stream) {
+                    let signature = include_signature.then(|| sign_request(&req));
                     let resp = Response::Challenge {
                         ok,
                         signature,
@@ -96,6 +100,37 @@ impl Drop for MockDaemon {
     }
 }
 
+/// Seed of the synthetic phone key that the trust file lists.
+const PHONE_SEED: [u8; 32] = [0x42; 32];
+
+/// The phone's signature over the challenge PAM sent.
+fn sign_request(req: &Request) -> Vec<u8> {
+    let Request::Challenge { nonce, payload, .. } = req else {
+        return Vec::new();
+    };
+    let frame = Frame {
+        version: SYAUTH_WIRE_VERSION_V1,
+        nonce: nonce.as_slice().try_into().unwrap_or_default(),
+        payload: payload.clone(),
+        tag: [0; TAG_LEN],
+    };
+    sign_frame(&SigningKey::from_bytes(&PHONE_SEED), &frame)
+        .map(|s| s.to_bytes().to_vec())
+        .unwrap_or_default()
+}
+
+fn req() -> AuthRequest {
+    AuthRequest {
+        user: "alice".into(),
+        context: syauth_core::AuthContext {
+            service: "sudo".into(),
+            user: "alice".into(),
+            tty: "/dev/pts/0".into(),
+            command: "sudo true".into(),
+        },
+    }
+}
+
 /// Tempdir with 0o700 perms (SPEC §4.4 — BondStore::save refuses
 /// looser parents).
 fn make_tempdir_0o700() -> TempDir {
@@ -110,7 +145,7 @@ fn make_tempdir_0o700() -> TempDir {
 /// Build a tempdir-backed `Config` with one Bonded peer in
 /// `bonds.toml`.
 fn config_with_one_bonded() -> (TempDir, Config, String) {
-    let pubkey = [0x42u8; 32];
+    let pubkey = SigningKey::from_bytes(&PHONE_SEED).verifying_key().to_bytes();
     let peer_id = peer_id_from_pubkey(&pubkey);
     let tmp = make_tempdir_0o700();
     let mut store = BondStore::empty();
@@ -125,6 +160,15 @@ fn config_with_one_bonded() -> (TempDir, Config, String) {
         .expect("add bond");
     store.save(&tmp.path().join("bonds.toml")).expect("save bonds");
     let cfg = Config::for_tests(tmp.path()).with_socket_path(tmp.path().join("auth.sock"));
+    save_trusted(
+        &cfg.trust_dir,
+        "alice",
+        &[TrustedKey {
+            pubkey,
+            name: "test".into(),
+        }],
+    )
+    .expect("trust phone");
     (tmp, cfg, peer_id)
 }
 
@@ -137,7 +181,7 @@ fn config_with_one_bonded() -> (TempDir, Config, String) {
 fn tc01_ok_returns_pam_success() {
     let (_tmp, cfg, peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_OK, true, true);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::Success { peer_id: got } => assert_eq!(*got, peer_id),
         other => panic!("expected Success, got {other:?}"),
@@ -150,7 +194,7 @@ fn tc01_ok_returns_pam_success() {
 fn tc02_denied_returns_pam_auth_err() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_DENIED, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_DENIED),
         other => panic!("expected AuthErr(denied), got {other:?}"),
@@ -162,7 +206,7 @@ fn tc02_denied_returns_pam_auth_err() {
 fn tc03_replay_returns_pam_auth_err() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_REPLAY, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_REPLAY),
         other => panic!("expected AuthErr(replay), got {other:?}"),
@@ -174,7 +218,7 @@ fn tc03_replay_returns_pam_auth_err() {
 fn tc04_bad_signature_returns_pam_auth_err() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_BAD_SIGNATURE, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_BAD_SIGNATURE),
         other => panic!("expected AuthErr(bad-signature), got {other:?}"),
@@ -186,7 +230,7 @@ fn tc04_bad_signature_returns_pam_auth_err() {
 fn tc05_response_timeout_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_RESPONSE_TIMEOUT, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_RESPONSE_TIMEOUT),
         other => panic!("expected AuthInfoUnavail(response-timeout), got {other:?}"),
@@ -198,7 +242,7 @@ fn tc05_response_timeout_returns_authinfo_unavail() {
 fn tc06_offline_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_OFFLINE, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_OFFLINE),
         other => panic!("expected AuthInfoUnavail(offline), got {other:?}"),
@@ -210,7 +254,7 @@ fn tc06_offline_returns_authinfo_unavail() {
 fn tc07_busy_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_BUSY, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_BUSY),
         other => panic!("expected AuthInfoUnavail(busy), got {other:?}"),
@@ -222,7 +266,7 @@ fn tc07_busy_returns_authinfo_unavail() {
 fn tc08_unknown_peer_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_UNKNOWN_PEER, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_UNKNOWN_PEER),
         other => panic!("expected AuthInfoUnavail(unknown-peer), got {other:?}"),
@@ -234,7 +278,7 @@ fn tc08_unknown_peer_returns_authinfo_unavail() {
 fn tc09_transport_error_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_TRANSPORT_ERROR, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_TRANSPORT_ERROR),
         other => panic!("expected AuthInfoUnavail(transport-error), got {other:?}"),
@@ -246,7 +290,7 @@ fn tc09_transport_error_returns_authinfo_unavail() {
 fn tc10_adapter_missing_returns_authinfo_unavail() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), OUTCOME_REASON_ADAPTER_MISSING, false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_ADAPTER_MISSING),
         other => panic!("expected AuthInfoUnavail(adapter-missing), got {other:?}"),
@@ -263,7 +307,7 @@ fn tc11_daemon_socket_missing_falls_through_under_50_ms() {
     let (tmp, cfg, _peer_id) = config_with_one_bonded();
     let cfg = cfg.with_socket_path(tmp.path().join("does-not-exist.sock"));
     let started = Instant::now();
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     let elapsed = started.elapsed();
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_TRANSPORT_ERROR),
@@ -283,7 +327,7 @@ fn tc11_daemon_socket_missing_falls_through_under_50_ms() {
 fn tc12_empty_bond_store_short_circuits_before_daemon() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = Config::for_tests(tmp.path());
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, REASON_NO_BONDED_PEER),
         other => panic!("expected AuthInfoUnavail(no bonded peer), got {other:?}"),
@@ -295,7 +339,7 @@ fn tc12_empty_bond_store_short_circuits_before_daemon() {
 fn tc13_unknown_reason_defensively_returns_auth_err() {
     let (_tmp, cfg, _peer_id) = config_with_one_bonded();
     let _daemon = MockDaemon::new(cfg.socket_path.clone(), "future-version-skew", false, false);
-    let outcome = auth::authenticate(&cfg);
+    let outcome = auth::authenticate(&cfg, &req());
     match &outcome {
         AuthOutcome::AuthErr { .. } => {}
         other => panic!("expected AuthErr (defensive), got {other:?}"),

@@ -15,6 +15,7 @@ does not establish that the desktop is advertising or the phone is subscribed.
 | `/var/lib/syauth/bonds.toml` | Desktop application bond records: peer public keys, names, and status |
 | `/var/lib/syauth/keys/<peer_id>.bin` | Per-peer 32-byte application bond material; current desktop path reads files |
 | `/var/lib/syauth/last.log` | Authentication transaction log |
+| `/etc/syauth/trusted/<user>` | Root-owned list of phone public keys PAM accepts for `<user>`, one `<hex key> <name>` per line. Written by `sudo syauth trust` |
 | `$XDG_RUNTIME_DIR/syauth/auth.sock` | Daemon RPC socket, mode `0600` |
 | `$XDG_RUNTIME_DIR/syauth/presenced.pid` | Daemon single-instance lock |
 | `$XDG_CONFIG_HOME/systemd/user/syauth-presenced.service` | Installed user unit; falls back to `~/.config/systemd/user` |
@@ -39,7 +40,7 @@ The active parser accepts `socket=<path>`. It resolves the socket in this order:
 2. `$XDG_RUNTIME_DIR/syauth/auth.sock` when that environment variable is nonempty.
 3. `/run/user/<effective-uid>/syauth/auth.sock`.
 
-PAM can run under a different account or environment from the desktop session. Inspect the actual daemon path before selecting an override. The module reads `/var/lib/syauth/bonds.toml` and chooses the first non-revoked peer in record order; it does not race all bonded phones.
+PAM can run under a different account or environment from the desktop session. Inspect the actual daemon path before selecting an override. The module goes through `/etc/syauth/trusted/<user>` in file order and chooses the first key whose phone has a non-revoked bond in `/var/lib/syauth/bonds.toml`; it does not race all bonded phones. The order of `bonds.toml` does not affect the choice. The socket path affects only availability: PAM verifies the phone's signature itself, so a wrong or hostile socket can make phone authentication fail but cannot make it succeed.
 
 The parser does not load `/etc/syauth.conf`. It ignores unknown module arguments, including `timeout=`.
 

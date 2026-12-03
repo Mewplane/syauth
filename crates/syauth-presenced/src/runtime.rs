@@ -156,12 +156,11 @@ pub struct Config {
     /// Optional pre-seeded responses (S-008 test seam) — only honored
     /// when [`Config::peripheral_mode`] is [`PeripheralMode::Fake`].
     pub inject_responses: Vec<InjectedResponse>,
-    /// Optional fixed challenge nonce (S-008 test seam) — when set,
-    /// the dispatcher calls
-    /// `Orchestrator::issue_challenge_with_nonce` instead of the
-    /// random-nonce production entry point. Production always
-    /// `None`.
-    pub test_fixed_nonce: Option<[u8; syauth_core::NONCE_LEN]>,
+    /// Optional Ed25519 seed (test seam): the fake peripheral answers
+    /// every challenge with a signature from this key, like a phone
+    /// that approves every request. Honored only in
+    /// [`PeripheralMode::Fake`]; production always `None`.
+    pub test_sign_seed: Option<[u8; 32]>,
 }
 
 impl Config {
@@ -179,7 +178,7 @@ impl Config {
             expected_uid: None,
             peripheral_mode: PeripheralMode::Real,
             inject_responses: Vec::new(),
-            test_fixed_nonce: None,
+            test_sign_seed: None,
         }
     }
 }
@@ -225,7 +224,6 @@ pub async fn run(config: Config) -> Result<ShutdownReason, RunError> {
         expected_uid: config.expected_uid,
         reload_tx: reload_tx.clone(),
         orchestrator: orch_handle.clone(),
-        test_fixed_nonce: config.test_fixed_nonce,
         started_at: Some(std::time::SystemTime::now()),
     };
     let serve_task = tokio::spawn(async move {
@@ -495,6 +493,9 @@ fn spawn_inotify_watcher(bonds_file: &Path, reload_tx: mpsc::Sender<ReloadComman
 /// [`Config::peripheral_mode`] is [`PeripheralMode::Fake`].
 fn seed_fake_peripheral(config: &Config) -> Arc<dyn Peripheral + Send + Sync> {
     let fake = FakePeripheral::new();
+    if let Some(seed) = config.test_sign_seed {
+        fake.set_auto_sign(syauth_core::SigningKey::from_bytes(&seed));
+    }
     for injection in &config.inject_responses {
         fake.inject_response(&injection.peer_id, injection.bytes.clone());
     }

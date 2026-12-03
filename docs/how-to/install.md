@@ -210,6 +210,8 @@ The `--dry-run` command **writes the unit file** but skips the binary copy and `
 
 ## Install the Android app
 
+Update the desktop and the app together. An older app still approves requests from a current desktop, but shows only the computer name instead of the command being approved.
+
 Download the [signed Android APK](https://github.com/Mewplane/syauth/releases/download/v0.3.0/syauth-0.3.0-android.apk) and [SHA256SUMS](https://github.com/Mewplane/syauth/releases/download/v0.3.0/SHA256SUMS). Verify the downloaded file before opening it on your phone, or install it with ADB:
 
 ```sh

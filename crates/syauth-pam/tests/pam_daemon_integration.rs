@@ -24,14 +24,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ed25519_dalek::Signer;
 use pam_syauth::{
     auth::{self, AuthOutcome},
     config::Config,
+    request::AuthRequest,
 };
-use syauth_core::{
-    BOND_KEY_BYTES, Bond, BondStatus, BondStore, Frame, NONCE_LEN, SYAUTH_WIRE_VERSION_V1, SigningKey, TAG_LEN, peer_id_from_pubkey,
-};
+use syauth_core::{BOND_KEY_BYTES, Bond, BondStatus, BondStore, SigningKey, TrustedKey, peer_id_from_pubkey, save_trusted};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 
@@ -129,45 +127,14 @@ fn wait_for_socket(socket_path: &Path) {
     }
 }
 
-/// Deterministic nonce wired into the daemon via
-/// `--test-fixed-nonce`. Sixteen bytes of `0xAB`. The PAM client
-/// sends a separate (randomly-generated) nonce on the wire but the
-/// daemon ignores it — the daemon generates its own nonce server-
-/// side per SPEC §3 #6. With `--test-fixed-nonce` set, that
-/// server-side nonce becomes deterministic so the test can pre-sign
-/// the response body the orchestrator will verify.
-const TEST_FIXED_NONCE: [u8; NONCE_LEN] = [0xABu8; NONCE_LEN];
-
-/// Produce a hex-encoded Ed25519 signature over the challenge body
-/// the orchestrator will construct under `--test-fixed-nonce`. The
-/// orchestrator's challenge frame is `Frame { version =
-/// SYAUTH_WIRE_VERSION_V1, nonce = TEST_FIXED_NONCE, payload =
-/// Vec::new(), tag = [0u8; TAG_LEN] }`. The verifier signs against
-/// `body_bytes()` of the same frame.
-fn signature_over_fixed_nonce_frame() -> Vec<u8> {
-    let sk = SigningKey::from_bytes(&TEST_SIGNING_SEED);
-    let challenge = Frame {
-        version: SYAUTH_WIRE_VERSION_V1,
-        nonce: TEST_FIXED_NONCE,
-        payload: Vec::new(),
-        tag: [0u8; TAG_LEN],
-    };
-    let body = challenge.body_bytes().expect("encode challenge body");
-    sk.sign(&body).to_bytes().to_vec()
-}
-
 /// Drive the daemon binary end-to-end and assert the PAM client
 /// reaches `AuthOutcome::Success`.
 ///
-/// The daemon spawns with `--peripheral=fake`,
-/// `--test-fixed-nonce <hex>`, and `--inject-response
-/// <peer_id>:<sig-hex>`. The PAM client opens the socket, sends
-/// `Request::Challenge`, and the daemon's orchestrator runs
-/// `notify → wait_for_response → verify_frame → respond`. The
-/// signature verifies against the deterministic nonce, so the
-/// daemon returns `Response::Challenge { ok: true, signature:
-/// Some(<bytes>), reason: "ok" }` and PAM returns
-/// `AuthOutcome::Success`.
+/// The daemon spawns with `--peripheral=fake` and `--test-sign-seed`, so
+/// its fake phone signs whatever challenge it receives. PAM sends its own
+/// nonce and context, the daemon relays them, and PAM verifies the
+/// returned signature against the root-owned trust file (a tempdir owned
+/// by the test user here).
 #[test]
 fn end_to_end_against_real_daemon_binary() {
     let tmp = make_tempdir_0o700();
@@ -216,13 +183,6 @@ fn end_to_end_against_real_daemon_binary() {
         std::fs::set_permissions(&key_file, p).expect("chmod key file");
     }
 
-    // Pre-seed the FakePeripheral's response queue with the
-    // signature the daemon's verifier will accept against the
-    // deterministic `TEST_FIXED_NONCE` challenge.
-    let signed_bytes = signature_over_fixed_nonce_frame();
-    let inject_arg = format!("{peer_id}:{}", hex::encode(&signed_bytes));
-    let nonce_hex = hex::encode(TEST_FIXED_NONCE);
-
     let args: Vec<String> = vec![
         "--socket".to_string(),
         socket_path.to_string_lossy().into_owned(),
@@ -236,17 +196,35 @@ fn end_to_end_against_real_daemon_binary() {
         pidfile.to_string_lossy().into_owned(),
         "--peripheral".to_string(),
         "fake".to_string(),
-        "--inject-response".to_string(),
-        inject_arg,
-        "--test-fixed-nonce".to_string(),
-        nonce_hex,
+        "--test-sign-seed".to_string(),
+        hex::encode(TEST_SIGNING_SEED),
     ];
 
     let _daemon = DaemonProcess::spawn(args);
     wait_for_socket(&socket_path);
 
     let cfg = Config::for_tests(tmp.path()).with_socket_path(socket_path.clone());
-    let outcome = auth::authenticate(&cfg);
+    let request = AuthRequest {
+        user: "alice".into(),
+        context: syauth_core::AuthContext {
+            service: "sudo".into(),
+            user: "alice".into(),
+            tty: "/dev/pts/0".into(),
+            command: "sudo true".into(),
+        },
+    };
+    // Without a trust entry PAM never challenges the phone.
+    assert_eq!(auth::authenticate(&cfg, &request).reason(), auth::REASON_UNTRUSTED);
+    save_trusted(
+        &cfg.trust_dir,
+        "alice",
+        &[TrustedKey {
+            pubkey: *pk.as_bytes(),
+            name: "integration-phone".into(),
+        }],
+    )
+    .expect("trust phone");
+    let outcome = auth::authenticate(&cfg, &request);
 
     match &outcome {
         AuthOutcome::Success { peer_id: got_id } => {

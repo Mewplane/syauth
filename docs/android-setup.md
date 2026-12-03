@@ -217,7 +217,9 @@ and the phone app at the same time:
    same 4-word OOB code. The operator confirms a second time.
 
 On success both sides write a `Bond` record (`/var/lib/syauth/bonds.toml`
-on the desktop; app-private `syauth-bond.toml` on the phone). The
+on the desktop; app-private `syauth-bond.toml` on the phone). The desktop
+CLI then runs `sudo syauth trust` to add the phone's public key to the
+root-owned `/etc/syauth/trusted/$USER`, the only keys PAM accepts. The
 operator never edits a config file and never uses adb.
 
 The cryptographic invariant the two confirmations enforce: an attacker

@@ -8,15 +8,17 @@ The desktop provides `syauth` for administration and `syauth-presenced` for the 
 | --- | --- | --- |
 | `syauth pair` | Start numeric-comparison and application-code pairing | `--adapter hci0`, `--waybar`, `--force`, `--peer <name-substring>`, `--bond-dir <path>` |
 | `syauth list` | Print bond records as TSV, including revoked records | `--bond-dir <path>` |
-| `syauth revoke --id <peer_id>` | Mark a record revoked, retaining its history | `--reason <text>`, `--bond-dir <path>` |
+| `syauth revoke --id <peer_id>` | Mark a record revoked, retaining its history, and remove it from the trust file through `sudo` | `--reason <text>`, `--bond-dir <path>` |
+| `sudo syauth trust --id <peer_id>` | Add a bonded phone to `/etc/syauth/trusted/<user>` so PAM accepts its signatures. `pair` runs this for you | `--user <name>` (default: the user who ran `sudo`), `--bond-dir <path>` |
+| `sudo syauth untrust --id <peer_id>` | Remove a phone from the trust file | `--user <name>` |
 | `syauth status` | Inspect desktop state and query the daemon | `--json`, `--watch`, `--socket <path>`, `--bond-dir <path>`, `--adapter hci0` |
 | `syauth doctor` | Probe daemon, storage, permissions, BlueZ, and unit state | `--json`, `--socket <path>`, `--bonds-file <path>`, `--keys-dir <path>`, `--audit-log <path>` |
 
-`pair --force` replaces the application's existing peer record; it does not reset the Bluetooth system bond. `pair --yes` skips interactive confirmation and is intended for controlled test rigs. `--waybar` and `--yes` are mutually exclusive.
+After writing the bond, `pair` runs `sudo syauth trust` with the public key it negotiated, so `sudo` may ask for your password. `pair --force` replaces the application's existing peer record; it does not reset the Bluetooth system bond. `pair --yes` skips interactive confirmation and is intended for controlled test rigs. `--waybar` and `--yes` are mutually exclusive.
 
 `status --json` reports the daemon section in machine-readable form. A peer's `last_connect_ms_ago` is currently stamped by challenge activity, not a GATT connection event. `daemon.transport_ready` reports controller and advertisement health, sampled every two seconds. A missing or null value means the daemon cannot report transport health. This field does not report phone presence. Use notification subscription logs and an approved challenge to verify the phone connection.
 
-`doctor --skip-bluez`, `--skip-systemctl`, and `--skip-daemon` explicitly omit those probes for restricted environments. A skipped probe does not establish that its component works.
+`doctor` prints `untrusted_phone_<peer_id>` for each active bond missing from your trust file and `trust_store=error: <reason>` when PAM would reject the trust file; either reports `doctor=warn`. `doctor --skip-bluez`, `--skip-systemctl`, and `--skip-daemon` explicitly omit those probes for restricted environments. A skipped probe does not establish that its component works.
 
 ## Installation commands
 

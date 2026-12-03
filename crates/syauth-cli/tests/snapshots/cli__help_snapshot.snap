@@ -7,9 +7,11 @@ Phone-as-key unlock for Linux PAM
 Usage: syauth <COMMAND>
 
 Commands:
-  pair               Pair a phone with this desktop. Runs LE Secure Connections numeric comparison followed by the app-level OOB confirmation, then writes the bond on `[y/N]` = Y
+  pair               Pair a phone with this desktop. Runs LE Secure Connections numeric comparison followed by the app-level OOB confirmation, writes the bond on `[y/N]` = Y, then runs `sudo syauth trust` for it
   list               Print the bonds file as TSV: id\tname\tstatus\tcreated_at
   revoke             Mark a bond as revoked (idempotent). The bond record itself is preserved so the audit trail survives; the PAM module refuses unlock attempts from revoked peers
+  trust              Allow PAM to accept a bonded phone's signatures for a user. Writes the root-owned `/etc/syauth/trusted/<user>`; run with sudo
+  untrust            Remove a phone from a user's root-owned trust file; run with sudo
   status             Print adapter state, advertising state, bond count, and the most recent unlock outcome. Read-only — never writes to the host
   install-pam        Wire `pam_syauth.so` into a PAM service file, atomically and with a `.bak` snapshot of the original
   uninstall-pam      Restore a PAM service file from its `.bak` and remove the bak
