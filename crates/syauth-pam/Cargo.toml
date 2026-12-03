@@ -52,7 +52,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 # `ed25519-dalek` for the integration test that signs a synthetic
 # response with a known keypair before injecting it into the
 # daemon's `--peripheral=fake` test seam.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 hex = "0.4"
 
 # The workspace bans `unsafe_code` by default, but the entire purpose of this
