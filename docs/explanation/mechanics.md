@@ -41,7 +41,7 @@ Implementation anchors: [bond derivation](https://github.com/Mewplane/syauth/blo
 <div class="sy-mechanics" data-flow="discovery"></div>
 
 1. **Load active peers.** The desktop daemon reads bond records and their application key files. Revoked records do not become active unlock peers.
-2. **Advertise a rendezvous.** For each peer, the daemon derives a 16-byte session UUID using HKDF-SHA256 with the bond material and the current minute counter. It rotates the advertised UUID set at minute boundaries and also includes the pairing rendezvous derived from a zero key.
+2. **Advertise a rendezvous.** For each peer, the daemon derives a 16-byte session UUID using HKDF-SHA256 with the bond material and the current minute counter. It rotates the advertised UUID set at minute boundaries. The daemon never advertises the pairing rendezvous derived from a zero key; only `syauth pair` does, while its pairing window is open. With no active peer the daemon advertises nothing.
 3. **Observe and connect.** Android's companion association supports background wakeups. Its scan helper computes current and previous minute UUIDs; the persistent client reconnects to the remembered desktop using explicit LE transport and `autoConnect=true`.
 4. **Discover services.** The phone discovers the desktop's GATT services. A connection callback alone does not make the application channel ready.
 5. **Subscribe.** Android writes the challenge characteristic's CCCD to enable notifications. After subscription, the desktop can deliver a challenge without establishing a new link for each PAM request.

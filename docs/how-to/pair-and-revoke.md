@@ -6,6 +6,8 @@ Pairing records the phone's public signing key and the application bond material
 
 You need the [installed daemon and companion app](install.md), Bluetooth enabled on both devices, and permission to write the desktop bond store. Use your desktop account's terminal so the CLI can reach its daemon socket.
 
+`syauth pair` is the only way to pair. It makes the adapter pairable, answers the Bluetooth pairing request, advertises the pairing service, and asks you to confirm both codes. The presence daemon never pairs: it registers no Bluetooth agent, leaves the adapter's pairable and discoverable settings alone, and advertises only phones that are already bonded. It can keep running while you pair, and it picks up the new bond once `syauth pair` writes it. Starting pairing from the phone alone does not work. If `syauth pair` cannot register its advertisement because the controller has no free advertising instance, stop the daemon with `systemctl --user stop syauth-presenced` while pairing and start it again afterwards.
+
 1. Start the desktop pairing window:
 
     ```sh
@@ -31,6 +33,8 @@ If your desktop uses the sy Waybar applet, `syauth pair --waybar` moves the Blue
 ## Re-pair an existing record
 
 If the CLI reports that the phone is already bonded, decide whether to retain or replace that record. `syauth pair --force` permits replacing the desktop application record for that peer; it does not clear the OS Bluetooth bond. Re-pair after a phone reset or lost Keystore key, rather than copying private key material between phones.
+
+If every pairing fails right after the phone accepts it, BlueZ may still hold the phone's old key; see [re-pairing fails after removing the phone](troubleshoot.md#re-pairing-fails-after-removing-the-phone).
 
 Returning into Bluetooth range normally uses the existing bond. Do not re-pair to repair a temporary disconnect; follow [connection troubleshooting](troubleshoot.md#the-phone-is-bonded-but-does-not-receive-requests).
 
