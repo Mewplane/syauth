@@ -22,13 +22,19 @@
 
 use std::{
     io::{self, BufRead, Read, Write},
+    os::fd::AsFd as _,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use clap::Parser;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use syauth_core::{Bond, BondError, BondStatus, BondStore, peer_id_from_pubkey};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -316,20 +322,71 @@ impl OperatorLines {
     /// Spawn the one thread that owns the process stdin and forwards every
     /// line into this queue. The lock on `io::stdin()` is taken per line and
     /// released between lines, so nothing else in the process ever needs it.
-    pub fn spawn_stdin_reader(self) {
-        let spawn = std::thread::Builder::new().name("syauth-stdin".to_owned()).spawn(move || {
+    ///
+    /// The thread reads only after `poll` reports input, so dropping the
+    /// returned guard stops it within [`STDIN_POLL_MS`]. Callers must drop it
+    /// before another program, such as `sudo`, reads the terminal; a reader
+    /// left blocked on the terminal would take that program's input.
+    #[must_use]
+    pub fn spawn_stdin_reader(self) -> StdinReader {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let handle = std::thread::Builder::new().name("syauth-stdin".to_owned()).spawn(move || {
             let stdin = io::stdin();
-            loop {
-                let mut line = String::new();
-                match stdin.lock().read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        self.push(line.trim_end_matches(['\r', '\n']));
+            // Larger than std's stdin buffer, so each read bypasses it and
+            // returns only what `poll` reported, never blocking on a partial
+            // line.
+            let mut chunk = vec![0u8; STDIN_CHUNK_BYTES];
+            let mut pending = Vec::new();
+            while !stopped.load(Ordering::Relaxed) {
+                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(STDIN_POLL_MS)) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+                let read = match stdin.lock().read(&mut chunk) {
+                    Ok(0) | Err(_) => {
+                        // EOF: a final answer without a newline still counts.
+                        if !pending.is_empty() {
+                            self.push(String::from_utf8_lossy(&pending).trim_end_matches('\r'));
+                        }
+                        break;
                     }
+                    Ok(read) => read,
+                };
+                pending.extend_from_slice(&chunk[..read]);
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    self.push(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
                 }
             }
         });
-        debug_assert!(spawn.is_ok(), "stdin reader thread must spawn");
+        debug_assert!(handle.is_ok(), "stdin reader thread must spawn");
+        StdinReader { stop, handle: handle.ok() }
+    }
+}
+
+/// Poll interval of the stdin reader; bounds how long stopping it takes.
+pub const STDIN_POLL_MS: u16 = 100;
+
+/// Read size of the stdin reader; std buffers 8 KiB, so reads this large
+/// go straight to the descriptor.
+const STDIN_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Owns the stdin reader thread; dropping it stops and joins the thread.
+pub struct StdinReader {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StdinReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -437,7 +494,13 @@ pub enum PairingPhase {
         peer_id: String,
     },
     /// Bond is on disk; CLI is about to exit 0.
-    Bonded,
+    Bonded {
+        /// Stable BLAKE3-derived peer id of the new bond.
+        peer_id: String,
+        /// Phone public key negotiated in this run. `syauth trust` receives
+        /// it directly instead of re-reading the user-writable bond store.
+        pubkey: [u8; 32],
+    },
     /// Pair flow aborted. No bond was written.
     Revoked {
         /// Why the state machine ended up here.
@@ -869,6 +932,7 @@ pub async fn run_pair_with_io(
     // Phase 4: ProvisionalBonded → Bonded.
     let bond = build_bond(&outcome, &chosen);
     let peer_id = bond.peer_id.clone();
+    let pubkey = bond.pubkey;
     let _phase_provisional = PairingPhase::ProvisionalBonded { peer_id: peer_id.clone() };
     let path = bonds_path(&opts.bond_dir);
     let mut store = BondStore::load(&path)?;
@@ -894,7 +958,7 @@ pub async fn run_pair_with_io(
     // symmetric MAC key the unlock channel needs.
     write_pam_bond_key(&opts.bond_dir, &peer_id, &outcome.bond_key)?;
     writeln!(writer, "bonded {} id={peer_id}; run `syauth list` to verify", chosen.name)?;
-    Ok(PairingPhase::Bonded)
+    Ok(PairingPhase::Bonded { peer_id, pubkey })
 }
 
 /// Same as [`run_pair_with_io`] but wires stdio for the production binary.
@@ -907,7 +971,8 @@ pub async fn run_pair(opts: &PairOpts, backend: &dyn PairBackend) -> Result<Pair
     // that both prompts read (BUG-20261018-0120: locking stdin here instead
     // starves the BlueZ agent's prompt, which then never answers BlueZ).
     let lines = backend.operator_lines();
-    lines.clone().spawn_stdin_reader();
+    // Dropped when this function returns, before `syauth pair` runs sudo.
+    let _stdin_reader = lines.clone().spawn_stdin_reader();
     let mut reader = io::BufReader::new(lines.reader());
     let stdout = io::stdout();
     let mut writer = stdout.lock();
@@ -1212,7 +1277,7 @@ mod tests {
         let phase = run_pair_with_io(&opts, &ScriptedTestBackend, &mut reader, &mut writer)
             .await
             .expect("scripted-oob pair must reach Bonded");
-        assert_eq!(phase, PairingPhase::Bonded);
+        assert!(matches!(phase, PairingPhase::Bonded { .. }));
 
         let out = String::from_utf8_lossy(&writer);
         assert!(
@@ -1321,7 +1386,7 @@ mod tests {
         let phase = run_pair_with_io(&opts_second, &ScriptedTestBackend, &mut reader_second, &mut writer_second)
             .await
             .expect("second pair with --force must reach Bonded");
-        assert_eq!(phase, PairingPhase::Bonded);
+        assert!(matches!(phase, PairingPhase::Bonded { .. }));
 
         let out = String::from_utf8_lossy(&writer_second);
         let expected_peer_id = peer_id_from_pubkey(&SCRIPTED_TEST_PUBKEY);

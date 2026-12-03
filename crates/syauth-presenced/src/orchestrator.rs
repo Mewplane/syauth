@@ -829,49 +829,39 @@ impl Orchestrator {
     /// last 32 records on power loss; losing one record because the
     /// disk is full is a strictly weaker failure).
     pub async fn issue_challenge(&self, peer_id: &str, deadline: StdDuration) -> ChallengeOutcome {
-        let t_start_ms = epoch_millis(SystemTime::now());
-        let peer_state = match self.lookup_peer(peer_id).await {
-            Some(s) => s,
-            None => {
-                self.audit_outcome(peer_id, ZERO_NONCE_HEX, t_start_ms, OUTCOME_REASON_UNKNOWN_PEER)
-                    .await;
-                return ChallengeOutcome::UnknownPeer;
-            }
-        };
+        self.challenge(peer_id, None, &[], deadline).await
+    }
 
-        let permit = match self.acquire_challenge_slot(&peer_state.challenge_slot).await {
-            Some(p) => p,
-            None => {
-                let t_end_ms = epoch_millis(SystemTime::now());
-                self.audit_at(peer_id, ZERO_NONCE_HEX, t_start_ms, t_end_ms, OUTCOME_REASON_BUSY)
-                    .await;
-                return ChallengeOutcome::Busy;
-            }
-        };
-
-        stamp_liveness(&peer_state.liveness, SystemTime::now()).await;
-
-        let mut nonce = [0u8; NONCE_BYTES];
-        if let Err(err) = getrandom::fill(&mut nonce) {
-            let t_end_ms = epoch_millis(SystemTime::now());
-            self.audit_at(peer_id, ZERO_NONCE_HEX, t_start_ms, t_end_ms, OUTCOME_REASON_TRANSPORT_ERROR)
-                .await;
-            drop(permit);
-            return ChallengeOutcome::TransportError(PeripheralError::Backend {
-                reason: format!("nonce rng: {err}"),
-            });
-        }
-        let outcome = self.run_challenge(peer_id, nonce, deadline, &peer_state, t_start_ms).await;
-        drop(permit);
-        outcome
+    /// Relay a challenge whose nonce and payload the PAM module chose.
+    ///
+    /// The PAM module verifies the returned signature over
+    /// `version || nonce || payload` itself, so it does not have to
+    /// trust this daemon's verdict. The daemon still verifies the
+    /// signature against the bonded key and checks its nonce cache, and
+    /// otherwise behaves like [`Self::issue_challenge`].
+    pub async fn relay_challenge(
+        &self,
+        peer_id: &str,
+        nonce: [u8; NONCE_BYTES],
+        payload: &[u8],
+        deadline: StdDuration,
+    ) -> ChallengeOutcome {
+        self.challenge(peer_id, Some(nonce), payload, deadline).await
     }
 
     /// Test-only entry point that bypasses [`getrandom::fill`] so a
     /// test can force a deterministic nonce collision against the
     /// per-peer [`NonceCache`]. Production callers go through
-    /// [`Self::issue_challenge`].
+    /// [`Self::issue_challenge`] or [`Self::relay_challenge`].
     #[doc(hidden)]
     pub async fn issue_challenge_with_nonce(&self, peer_id: &str, nonce: [u8; NONCE_BYTES], deadline: StdDuration) -> ChallengeOutcome {
+        self.challenge(peer_id, Some(nonce), &[], deadline).await
+    }
+
+    /// Shared body of the challenge entry points: admit the caller
+    /// through the per-peer slot, pick a random nonce unless one is
+    /// given, and run the state machine.
+    async fn challenge(&self, peer_id: &str, nonce: Option<[u8; NONCE_BYTES]>, payload: &[u8], deadline: StdDuration) -> ChallengeOutcome {
         let t_start_ms = epoch_millis(SystemTime::now());
         let peer_state = match self.lookup_peer(peer_id).await {
             Some(s) => s,
@@ -881,6 +871,7 @@ impl Orchestrator {
                 return ChallengeOutcome::UnknownPeer;
             }
         };
+
         let permit = match self.acquire_challenge_slot(&peer_state.challenge_slot).await {
             Some(p) => p,
             None => {
@@ -890,8 +881,32 @@ impl Orchestrator {
                 return ChallengeOutcome::Busy;
             }
         };
+
         stamp_liveness(&peer_state.liveness, SystemTime::now()).await;
-        let outcome = self.run_challenge(peer_id, nonce, deadline, &peer_state, t_start_ms).await;
+
+        let nonce = match nonce {
+            Some(nonce) => nonce,
+            None => {
+                let mut nonce = [0u8; NONCE_BYTES];
+                if let Err(err) = getrandom::fill(&mut nonce) {
+                    let t_end_ms = epoch_millis(SystemTime::now());
+                    self.audit_at(peer_id, ZERO_NONCE_HEX, t_start_ms, t_end_ms, OUTCOME_REASON_TRANSPORT_ERROR)
+                        .await;
+                    drop(permit);
+                    return ChallengeOutcome::TransportError(PeripheralError::Backend {
+                        reason: format!("nonce rng: {err}"),
+                    });
+                }
+                nonce
+            }
+        };
+        let challenge = Frame {
+            version: SYAUTH_WIRE_VERSION_V1,
+            nonce,
+            payload: payload.to_vec(),
+            tag: [0u8; TAG_LEN],
+        };
+        let outcome = self.run_challenge(peer_id, challenge, deadline, &peer_state, t_start_ms).await;
         drop(permit);
         outcome
     }
@@ -912,25 +927,19 @@ impl Orchestrator {
     }
 
     /// Body of the challenge state machine. Runs after the per-peer
-    /// semaphore admits the caller and a nonce is in hand. The
-    /// permit is owned by the caller (`issue_challenge` /
-    /// `issue_challenge_with_nonce`) and dropped after this future
-    /// returns.
+    /// semaphore admits the caller and the challenge body is in hand.
+    /// The permit is owned by the caller ([`Self::challenge`]) and
+    /// dropped after this future returns.
     async fn run_challenge(
         &self,
         peer_id: &str,
-        nonce: [u8; NONCE_BYTES],
+        mut challenge: Frame,
         deadline: StdDuration,
         peer_state: &PeerState,
         t_start_ms: u128,
     ) -> ChallengeOutcome {
+        let nonce = challenge.nonce;
         let nonce_hex = hex::encode(nonce);
-        let mut challenge = Frame {
-            version: SYAUTH_WIRE_VERSION_V1,
-            nonce,
-            payload: Vec::new(),
-            tag: [0u8; TAG_LEN],
-        };
         // Compute the BLAKE3-keyed-hash MAC over the frame body so the
         // phone's `verifyChallengeFrame(bond_key, frame)` accepts it.
         // S-006's stub left tag=zero; the phone correctly rejects that

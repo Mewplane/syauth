@@ -14,12 +14,12 @@ Three mechanisms work together: pairing pins an identity, discovery prepares a c
 | Actor | Responsibility |
 | --- | --- |
 | Application and PAM stack | Ask for authentication and apply the service's access policy |
-| `pam_syauth.so` | Select an active peer, call the daemon over a local Unix socket, and map the returned reason to a PAM code |
-| `syauth-presenced` | Own the Linux BLE peripheral, advertise, send challenges, verify phone signatures, and keep recent accepted nonces |
-| Android companion | Maintain the GATT client, show the bonded host's name, obtain approval, and return a signature |
+| `pam_syauth.so` | Select a phone listed in the root-owned trust file, create the nonce and request context, call the daemon over a local Unix socket, and verify the returned signature |
+| `syauth-presenced` | Own the Linux BLE peripheral, advertise, relay challenges, check phone signatures for diagnostics, and keep recent accepted nonces |
+| Android companion | Maintain the GATT client, show the bonded host's name and the request context, obtain approval, and return a signature |
 | Android Keystore and BiometricPrompt | Gate use of the phone's signing key on a fresh strong biometric |
 
-The long-running daemon keeps radio state outside the synchronous PAM call. PAM does not create a new BLE connection for each request or perform the signature verification itself.
+The long-running daemon keeps radio state outside the synchronous PAM call, so PAM does not create a new BLE connection for each request. The daemon runs as the desktop user, so PAM does not trust its verdict and verifies the signature itself.
 
 ## Pairing: establish the phone identity
 
@@ -34,7 +34,7 @@ The long-running daemon keeps radio state outside the synchronous PAM call. PAM 
 
 The private signing key remains behind its Android Keystore alias. The public-key derivation in step 4 does not create a secret unknown to anyone who knows those public keys. The application confirmation is useful for checking the exchanged identities, but is not a substitute for a confidential key exchange. See [the security boundaries](security.md#implementation-and-design).
 
-Implementation anchors: [bond derivation](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-core/src/bond.rs), [phone exchange wiring](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/pair/impl/RealPairBackendWiring.kt), [Keystore key generation](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/pair/impl/KeystoreKeyGenerator.kt).
+Implementation anchors: [bond derivation](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-core/src/bond.rs), [phone exchange wiring](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/pair/impl/RealPairBackendWiring.kt), [Keystore key generation](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/pair/impl/KeystoreKeyGenerator.kt).
 
 ## Discovery: prepare the channel
 
@@ -52,24 +52,24 @@ The UUID is a matching mechanism, not proof of distance or authorization. Someon
 
 When the radio disconnects, Android retries setup through service discovery and subscription. The desktop discards a closed notifier while keeping its GATT application registered for re-subscription. OS scheduling, Doze, adapter behavior, and manufacturer restrictions affect recovery; a successful radio toggle is not evidence for all range-loss cases.
 
-Implementation anchors: [session UUID derivation](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-transport/src/bluez.rs), [phone scan slots](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/BleScanController.kt), [persistent phone connection](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/PersistentGattClient.kt), [notification lifecycle](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-transport/src/peripheral/notification.rs).
+Implementation anchors: [session UUID derivation](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-transport/src/bluez.rs), [phone scan slots](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/BleScanController.kt), [persistent phone connection](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/PersistentGattClient.kt), [notification lifecycle](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-transport/src/peripheral/notification.rs).
 
 ## Unlock: a fresh signature for each request
 
 <div class="sy-mechanics" data-flow="unlock"></div>
 
-1. **PAM asks.** A service such as sudo calls PAM. `pam_syauth.so` reads the default bond store, selects the first non-revoked peer, and sends a typed challenge request over the daemon's Unix socket.
-2. **The daemon challenges.** It acquires that peer's single challenge slot and generates a random 16-byte nonce. It builds `version || nonce || payload`, with an empty payload in this path, appends a 16-byte keyed-BLAKE3 tag, and notifies the phone.
-3. **The phone asks you.** The current Android callbacks strip the tag and pass the body to the approval activity. The displayed computer name comes from the saved bond. You tap **Approve**; the active path then requests `BIOMETRIC_STRONG` authentication.
+1. **PAM asks.** A service such as sudo calls PAM. `pam_syauth.so` picks the first non-revoked bonded phone that `/etc/syauth/trusted/<user>` lists. It generates a random 16-byte nonce, encodes the request context (service, user, terminal, command line), and sends both over the daemon's Unix socket.
+2. **The daemon relays.** It acquires that peer's single challenge slot and builds `version || nonce || payload` from PAM's nonce and context. It appends a 16-byte keyed-BLAKE3 tag and notifies the phone.
+3. **The phone asks you.** The current Android callbacks strip the tag and pass the body to the approval activity. The screen and the biometric prompt show the computer name from the saved bond and the request context from the payload. You tap **Approve**; the active path then requests `BIOMETRIC_STRONG` authentication and asks for a confirming tap after face authentication.
 4. **Keystore signs.** BiometricPrompt authorizes one operation using the stored Ed25519 key. The phone signs the challenge body, excluding its trailing tag, and writes a raw 64-byte signature to the response characteristic.
-5. **The daemon verifies.** It checks the signature against the pinned phone public key and the original challenge body. After verification, it checks and updates the peer's cache of the last 64 accepted nonces.
-6. **PAM returns.** The daemon sends the result over the local socket. PAM maps its reason to a return code. The full PAM stack applies the configured policy and decides whether another method can run.
+5. **The daemon checks and returns.** It checks the signature against the bonded phone key, updates the peer's cache of the last 64 accepted nonces, and returns the signature over the local socket.
+6. **PAM verifies.** PAM checks the signature against the trusted key and the exact nonce and payload it created. Only a valid signature returns `PAM_SUCCESS`. The full PAM stack applies the configured policy and decides whether another method can run.
 
-A captured signature covers one particular challenge body. Changing its nonce changes the signed message, so the captured response does not verify against a fresh challenge. The recent-nonce cache provides an additional check within the running daemon; it is not persistent across restarts.
+A captured signature covers one particular challenge body. A new nonce changes the signed message, so the captured response does not verify against a fresh challenge. The same holds for the context, so an approval for one command does not authorize another.
 
-The active phone callbacks do not call the core MAC verifier before showing the prompt. The active PAM handler trusts the daemon's reason rather than verifying the response itself. These boundaries are material to the [security model](security.md), even though the common happy-path animation ends with verification success.
+The active phone callbacks do not call the core MAC verifier before showing the prompt. PAM's signature check does not depend on it: a prompt showing anything other than PAM's own request produces a signature PAM rejects. See the [security model](security.md).
 
-Implementation anchors: [PAM authentication](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-pam/src/auth.rs), [daemon state machine](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-presenced/src/orchestrator.rs), [phone callback](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/SyauthCompanionService.kt), [approval and signing](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/ChallengeApprovalActivity.kt).
+Implementation anchors: [PAM authentication](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-pam/src/auth.rs), [daemon state machine](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-presenced/src/orchestrator.rs), [phone callback](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/SyauthCompanionService.kt), [approval and signing](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/ChallengeApprovalActivity.kt).
 
 ## When the happy path stops
 

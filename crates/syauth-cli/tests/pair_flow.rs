@@ -239,7 +239,7 @@ async fn pair_golden_flow_writes_bond_and_list_shows_it() {
 
     let (phase, out) = drive_pair(&opts, &backend, "").await.expect("golden pair must succeed");
 
-    assert_eq!(phase, PairingPhase::Bonded);
+    assert!(matches!(phase, PairingPhase::Bonded { .. }));
     assert!(out.contains("LE Secure Connections: yes"), "adapter banner: {out}");
     assert!(out.contains(&format!("{GOLDEN_NUMERIC_CODE:06}")), "BT numeric code: {out}");
     assert!(out.contains("bonded"), "bonded banner: {out}");
@@ -550,7 +550,7 @@ async fn pair_flow_prompt_is_served_by_the_operator_line_queue() {
         .await
         .expect("a keystroke delivered mid-run must resolve the prompt");
 
-    assert_eq!(phase, PairingPhase::Bonded);
+    assert!(matches!(phase, PairingPhase::Bonded { .. }));
     let out = String::from_utf8_lossy(&writer).into_owned();
     assert!(out.contains("bonded"), "bonded banner must land: {out}");
 }

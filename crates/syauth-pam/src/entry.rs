@@ -165,10 +165,10 @@ where
 ///   of the call.
 /// * `argv` is either null or points to `argc` valid `*const c_char` entries.
 ///
-/// In the S-008 stub we read neither pointer; the parameters exist to match
-/// the ABI signature.
+/// `pamh` is read for `PAM_USER`, `PAM_SERVICE`, and `PAM_TTY`; every
+/// string is copied before the call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pam_sm_authenticate(_pamh: *mut c_void, _flags: c_int, argc: c_int, argv: *const *const c_char) -> c_int {
+pub unsafe extern "C" fn pam_sm_authenticate(pamh: *mut c_void, _flags: c_int, argc: c_int, argv: *const *const c_char) -> c_int {
     run_entry(|| {
         // SAFETY: libpam guarantees `argv` is either null or points
         // to `argc` valid `*const c_char` entries. The helper
@@ -178,7 +178,19 @@ pub unsafe extern "C" fn pam_sm_authenticate(_pamh: *mut c_void, _flags: c_int, 
         let argv_strings = unsafe { collect_pam_argv(argc, argv) };
         let argv_refs: Vec<&str> = argv_strings.iter().map(String::as_str).collect();
         let cfg = Config::from_pam_argv(&argv_refs);
-        let outcome = auth::authenticate(&cfg);
+        // SAFETY: libpam owns this live handle throughout the entry point;
+        // every string item is copied before the helper returns.
+        let Some(request) = (unsafe { crate::request::from_handle(pamh.cast()) }) else {
+            log_info("syauth: unlock unavailable reason=unknown-user");
+            return PAM_AUTHINFO_UNAVAIL;
+        };
+        let outcome = auth::authenticate(&cfg, &request);
+        if outcome.reason() == auth::REASON_UNTRUSTED {
+            log_info(&format!(
+                "syauth: no phone trusted for user={}; pair it again with `syauth pair --force`",
+                request.user
+            ));
+        }
         log_info(&format!(
             "syauth: unlock {} reason={} peer_id={}",
             if outcome.is_success() { "success" } else { "denied" },

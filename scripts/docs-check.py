@@ -23,7 +23,7 @@ SITE_PREFIX = urlsplit(safe_load((ROOT / "mkdocs.yml").read_text()).get("site_ur
 PREVIEW = ROOT / "target" / "docs-preview"
 MECHANICS = "explanation/mechanics/"
 LAST_STAGES = {
-    "unlock": "PAM result",
+    "unlock": "PAM verifies",
     "pairing": "Save the bond",
     "discovery": "Ready for a request",
 }

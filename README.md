@@ -42,7 +42,7 @@ syauth --version
 
 This installs the CLI, `syauth-presenced` daemon, and PAM module; storage, service activation, and PAM still need configuration. See [profile installation and setup](docs/how-to/install.md#install-with-nix) for details and update/removal commands.
 
-For NixOS, add `github:Mewplane/syauth` as a flake input and import `syauth.nixosModules.default`. Enable `services.syauth`, set `desktopUser` to your existing desktop account, and select the PAM services through `pam.services` (empty by default). The module manages the package, private bond-store directory, and daemon in that account's systemd user session. Run pairing as that account, without `sudo`.
+For NixOS, add `github:Mewplane/syauth` as a flake input and import `syauth.nixosModules.default`. Enable `services.syauth`, set `desktopUser` to your existing desktop account, and select the PAM services through `pam.services` (empty by default). The module manages the package, private bond-store directory, and daemon in that account's systemd user session. Run pairing as that account, without `sudo`; `syauth pair` runs `sudo syauth trust` itself to add the phone to the root-owned trust file PAM reads.
 
 Follow the [installation guide](docs/how-to/install.md#configure-nixos) for the complete flake configuration and activation commands. The [NixOS module reference](docs/reference/nix-modules.md) documents all options and PAM policy.
 
@@ -50,7 +50,7 @@ Follow the [installation guide](docs/how-to/install.md#configure-nixos) for the 
 
 1. Install the desktop package and signed Android companion.
 2. Follow [storage and user-service setup](https://mewplane.github.io/syauth/how-to/install/#prepare-storage-and-the-user-service).
-3. Run `syauth pair`, complete numeric comparison on both devices, and confirm the bond with `syauth list`.
+3. Run `syauth pair`, complete numeric comparison on both devices, enter your password when `sudo` asks to add the phone to the root-owned trust file, and confirm the bond with `syauth list`.
 4. Read the [PAM policy reference](https://mewplane.github.io/syauth/reference/configuration/#pam-policy), configure one service, and complete [your first unlock](https://mewplane.github.io/syauth/tutorials/first-unlock/).
 
 ```sh

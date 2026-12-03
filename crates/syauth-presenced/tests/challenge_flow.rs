@@ -30,12 +30,12 @@ use std::{
 };
 
 use syauth_core::{
-    Bond, BondStatus, Frame, NONCE_LEN, SIGNATURE_LEN, SYAUTH_WIRE_VERSION_V1, SigningKey, bond::PUBKEY_LEN, compute_tag,
-    peer_id_from_pubkey, sign_frame,
+    Bond, BondStatus, Frame, MAX_CONTEXT_LEN, NONCE_LEN, SIGNATURE_LEN, SYAUTH_WIRE_VERSION_V1, SigningKey, VerifyingKey, bond::PUBKEY_LEN,
+    compute_tag, peer_id_from_pubkey, sign_frame, verify_frame,
 };
 use syauth_presenced::{
     AuditLog, ChallengeOutcome, DEFAULT_AUTH_TIMEOUT, OUTCOME_REASON_BAD_SIGNATURE, OUTCOME_REASON_OK, OUTCOME_REASON_RESPONSE_TIMEOUT,
-    Orchestrator,
+    OUTCOME_REASON_TRANSPORT_ERROR, Orchestrator, Request, Response, ServeConfig, read_frame, serve, write_frame,
 };
 use syauth_transport::{BOND_KEY_BYTES, FakePeripheral, Peripheral};
 use tempfile::TempDir;
@@ -333,4 +333,85 @@ async fn audit_log_appended_with_outcome() {
         );
     }
     drop(guard);
+}
+
+/// The PAM module chooses the nonce and the request context and verifies
+/// the signature itself, so the daemon must relay both unchanged.
+#[tokio::test]
+async fn relayed_challenge_carries_the_callers_nonce_and_payload() {
+    let signing_key = SigningKey::from_bytes(&SIGNING_KEY_SEED);
+    let bond = fixture_bond(&signing_key);
+    let td = TempDir::new().expect("tempdir");
+    let (audit_log, _audit_path) = open_audit_log(&td);
+    let fake = FakePeripheral::new();
+    fake.set_auto_sign(SigningKey::from_bytes(&SIGNING_KEY_SEED));
+    let orchestrator = build_orchestrator(fake.clone(), bond.clone(), audit_log).await;
+
+    let payload = b"syauth-ctx/1\nservice=sudo\nuser=alice\ntty=/dev/pts/0\ncommand=sudo true";
+    let outcome = orchestrator
+        .relay_challenge(&bond.peer_id, [7; NONCE_LEN], payload, DEFAULT_AUTH_TIMEOUT)
+        .await;
+    let ChallengeOutcome::Ok { signature } = outcome else {
+        panic!("expected Ok, got {outcome:?}");
+    };
+    let notified = Frame::decode(&fake.notify_calls()[0].1).expect("challenge frame");
+    assert_eq!(notified.nonce, [7; NONCE_LEN]);
+    assert_eq!(notified.payload, payload);
+    let expected = Frame {
+        version: SYAUTH_WIRE_VERSION_V1,
+        nonce: [7; NONCE_LEN],
+        payload: payload.to_vec(),
+        tag: [0; syauth_core::TAG_LEN],
+    };
+    let verifying_key = VerifyingKey::from_bytes(&bond.pubkey).expect("verifying key");
+    verify_frame(&verifying_key, &expected, &signature).expect("signature covers the caller's nonce and payload");
+}
+
+/// A request the phone could not show in full, or with a nonce PAM could
+/// not check, never reaches the phone.
+#[tokio::test]
+async fn malformed_challenge_requests_are_refused_without_contacting_the_phone() {
+    let signing_key = SigningKey::from_bytes(&SIGNING_KEY_SEED);
+    let bond = fixture_bond(&signing_key);
+    let td = TempDir::new().expect("tempdir");
+    let (audit_log, _audit_path) = open_audit_log(&td);
+    let fake = FakePeripheral::new();
+    let orchestrator = build_orchestrator(fake.clone(), bond.clone(), audit_log).await;
+    let socket = td.path().join("auth.sock");
+    let config = ServeConfig {
+        socket_path: socket.clone(),
+        expected_uid: None,
+        reload_tx: None,
+        orchestrator: Some(orchestrator),
+        started_at: None,
+    };
+    let server = tokio::spawn(serve(config, std::future::pending()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !socket.exists() {
+        assert!(std::time::Instant::now() < deadline, "socket did not appear");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for (nonce, payload) in [
+        (vec![7; NONCE_LEN - 1], Vec::new()),
+        (vec![7; NONCE_LEN], vec![b'x'; MAX_CONTEXT_LEN + 1]),
+    ] {
+        let mut client = tokio::net::UnixStream::connect(&socket).await.expect("connect");
+        let request = Request::Challenge {
+            peer_id: bond.peer_id.clone(),
+            nonce,
+            payload,
+        };
+        write_frame(&mut client, &request).await.expect("request");
+        let response: Response = read_frame(&mut client).await.expect("response");
+        assert_eq!(
+            response,
+            Response::Challenge {
+                ok: false,
+                signature: None,
+                reason: OUTCOME_REASON_TRANSPORT_ERROR.to_owned(),
+            }
+        );
+    }
+    assert!(fake.notify_calls().is_empty(), "the phone must not be asked");
+    server.abort();
 }

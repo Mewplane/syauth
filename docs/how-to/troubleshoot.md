@@ -20,6 +20,28 @@ Expire the sudo authorization cache with `sudo -k`, then try `sudo -v`. Check th
 
 If the caller cannot resolve the desktop user's runtime directory, use an explicit `socket=/run/user/<desktop-uid>/syauth/auth.sock` PAM argument after checking the actual UID and path. Do not change directory permissions to make an incorrect socket path accessible.
 
+## The phone is paired but sudo never asks it
+
+PAM contacts the phone only if `/etc/syauth/trusted/<user>` lists it. Without an entry, PAM logs `reason=untrusted-phone` and falls through to the next method, and `syauth doctor` prints an `untrusted_phone_<peer_id>` line. Phones paired before PAM started checking the trust file have no entry. Pair the phone again:
+
+```sh
+syauth pair --force
+```
+
+Pairing hands the key negotiated with the phone to `sudo syauth trust`. `sudo syauth trust --id <peer_id>` also adds an entry, but it copies the key from `/var/lib/syauth/bonds.toml`, which your account can write. Use it only if nothing else could have changed that file since you paired.
+
+If a long command makes PAM log `reason=context-too-long`, it fell back because the phone could not show the whole command. A `trust_store=error` line from `syauth doctor` or `reason=trust-store-error` in the journal means PAM rejected the trust file; `syauth doctor` prints the reason.
+
+- If it names a line, that line is not `<64 hex digits> <name>`. Fix or delete the line with `sudoedit /etc/syauth/trusted/$USER`.
+- If it says a path must be owned by uid 0 and not be writable by group or others, someone other than root could have changed any trust file in that directory, including other users' files, and added keys. Fixing the ownership would keep such keys. Move the whole tree out of `/etc` in one step, then enroll each phone again with `syauth pair --force`:
+
+    ```sh
+    sudo mv /etc/syauth /root/syauth-untrusted
+    syauth pair --force
+    ```
+
+    While the tree is missing, PAM trusts no phone and falls back for every user. Re-pairing creates a fresh root-owned tree and passes the key negotiated with the phone to `sudo syauth trust`. Don't use `sudo syauth trust --id` here: it copies the key from `/var/lib/syauth/bonds.toml`, which your account can write and which may have been changed too. Every other user with a phone pairs it again the same way. Delete `/root/syauth-untrusted` afterwards.
+
 ## The phone is bonded but does not receive requests
 
 An active bond and `STATE_CONNECTED` are not sufficient. Notification setup must complete:
@@ -50,7 +72,7 @@ StrongBox support for Ed25519 varies. The app retries using Android Keystore wit
 
 The current response budget is eight seconds. Approve a request you initiated while it is active. A desktop timeout does not send authenticated cancellation to dismiss the phone's screen; a lingering prompt can be stale. Initiate a new request and dismiss the old screen rather than repeatedly approving it.
 
-`bad-signature` or `replay` cannot grant access through syauth. A phone-side Cancel currently sends 64 zero bytes, which the daemon classifies as `bad-signature`. The caller's PAM policy determines whether another module can authenticate afterward; consult [the result table](../reference/protocol.md#results-returned-to-pam).
+`bad-signature` or `replay` cannot grant access through syauth. PAM also reports `bad-signature` when the daemon answers `ok` without a signature that verifies over PAM's own request, for example when a daemon from an older release is still running after an upgrade; restart it with `systemctl --user restart syauth-presenced`. A phone-side Cancel currently sends 64 zero bytes, which the daemon classifies as `bad-signature`. The caller's PAM policy determines whether another module can authenticate afterward; consult [the result table](../reference/protocol.md#results-returned-to-pam).
 
 ## Undo a PAM installation
 

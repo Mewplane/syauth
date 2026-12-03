@@ -17,11 +17,11 @@ sudo -k
 sudo -v
 ```
 
-The phone should show an approval request naming your bonded computer. A cached sudo authorization would skip PAM, which is why the first command matters.
+The phone should show an approval request naming your bonded computer and the `sudo -v` command. A cached sudo authorization would skip PAM, which is why the first command matters.
 
 ## Approve on your phone
 
-Check the computer name, tap **Approve**, and complete the strong biometric prompt. Approve only the request you just initiated. The phone signs the challenge inside Android Keystore and sends the signature back over BLE.
+Check the computer name and the command, tap **Approve**, and complete the strong biometric prompt. Approve only the request you just initiated. The phone signs the challenge inside Android Keystore and sends the signature back over BLE.
 
 If the approval screen does not appear, return to the desktop's existing authentication method, then follow [troubleshooting](../how-to/troubleshoot.md).
 
