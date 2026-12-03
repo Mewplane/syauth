@@ -104,6 +104,23 @@ fn help_snapshot() {
 }
 
 #[test]
+fn adapter_help_names_bluez_default_adapter() {
+    // The kernel can renumber the controller (`hci0` → `hci1`), so the flag
+    // must fall back to BlueZ's default adapter rather than a fixed id.
+    for command in ["pair", "status"] {
+        let help = help_stdout(&[command, "--help"]);
+        assert!(
+            !help.contains("[default: hci0]"),
+            "{command} --adapter must not default to hci0: {help}"
+        );
+        assert!(
+            help.contains("Defaults to BlueZ's default adapter"),
+            "{command} --adapter help must name the fallback: {help}"
+        );
+    }
+}
+
+#[test]
 fn list_help_snapshot() {
     insta::assert_snapshot!("list_help_snapshot", help_stdout(&["list", "--help"]));
 }

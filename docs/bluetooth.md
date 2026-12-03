@@ -35,6 +35,19 @@ after this repair, versus 22 seconds before. These are individual observations,
 not a guaranteed latency. Physical leave-and-return and Doze need separate
 qualification. Android and radio scheduling still affect reconnection.
 
+The phone reconnects only after it sees the desktop's advertisement again.
+Android's `autoConnect=true` connection uses a low-duty background scan, and
+Linux advertises only every 1.28 seconds unless told otherwise. Before the
+daemon set an interval, a Pixel 8 Pro resubscribed 31 seconds after the daemon
+had restarted following a laptop resume. Reconnecting after a dropped link took
+between 2 seconds and over a minute. The daemon now advertises every 60 ms. On
+2026-11-30, with the Pixel 8 Pro on Android 16, five dropped links resubscribed
+in 3.8 to 4.3 seconds, including about 3 seconds of service discovery. After
+the daemon had been stopped for two minutes while the phone was in forced Doze,
+the phone resubscribed 2.6 seconds after the daemon started. A 20 ms interval
+was not faster. Headphones connected to the same adapter stayed connected
+throughout.
+
 Inspect both sides when recovery stalls:
 
 ```sh

@@ -200,7 +200,7 @@ Pairing follows SPEC §3.2 D5: LE Secure Connections numeric comparison
 followed by an app-level 4-word OOB confirmation. Run the desktop CLI
 and the phone app at the same time:
 
-1. **Desktop:** `syauth pair --adapter hci0`. The CLI powers the
+1. **Desktop:** `syauth pair`. The CLI powers BlueZ's default
    adapter on, registers a BlueZ `Agent` with `DisplayYesNo`
    capability, and starts advertising a rotating pair-mode UUID.
 2. **Phone:** open the syauth app and tap **Pair**. The app scans for
