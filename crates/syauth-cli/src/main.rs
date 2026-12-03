@@ -113,7 +113,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Cmd::InstallPam(opts) => run_install(&opts),
         Cmd::UninstallPam(opts) => run_uninstall(&opts),
         Cmd::InstallPresenced(opts) => run_install_presenced(&opts),
-        Cmd::Doctor(opts) => run_doctor_cli(&opts),
+        Cmd::Doctor(opts) => run_doctor_cli(&opts).await,
     }
 }
 
@@ -121,9 +121,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
 ///
 /// The host's pair-time key is generated per invocation and never
 /// persisted: the phone uses it only as HKDF input, and the derived
-/// `bond_key` is committed to disk once at pair time. This mirrors
-/// `syauth-presenced`, which likewise keeps a non-persisted host pubkey
-/// for the pair service.
+/// `bond_key` is committed to disk once at pair time. `syauth pair` is
+/// the only pairing path; `syauth-presenced` serves bonded phones only.
 async fn run_pair_cli(opts: &PairOpts) -> Result<()> {
     let mut secret = [0u8; SIGNING_KEY_SECRET_BYTES];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
@@ -133,8 +132,8 @@ async fn run_pair_cli(opts: &PairOpts) -> Result<()> {
     Ok(())
 }
 
-fn run_doctor_cli(opts: &DoctorOpts) -> Result<()> {
-    run_doctor(opts).map_err(Into::into)
+async fn run_doctor_cli(opts: &DoctorOpts) -> Result<()> {
+    run_doctor(opts).await.map_err(Into::into)
 }
 
 fn run_revoke_cli(opts: &RevokeOpts) -> Result<()> {
