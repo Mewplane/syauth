@@ -2,7 +2,7 @@
 
 syauth requires active phone approval and a fresh strong biometric for signing. That limits what a nearby device or a stolen unlocked phone can do without your cooperation. It does not prove physical distance or eliminate risks in the surrounding PAM policy.
 
-This page describes source revision `648375e`. The original design specification and some repository guides describe stronger properties than the active path implements. Treat the following distinctions as implementation facts, not changes to the approved specification.
+This page describes source revision `613d2f7`. The original design specification and some repository guides describe stronger properties than the active path implements. Treat the following distinctions as implementation facts, not changes to the approved specification.
 
 ## What verifies an unlock
 
@@ -52,6 +52,6 @@ Keep desktop key files private and do not copy them into logs or issue reports. 
 
 If you lose a phone, [revoke its application bond](../how-to/pair-and-revoke.md#revoke-a-phone) and remove the OS association when possible. Revoked records are retained for history and excluded from active daemon peers.
 
-Source: [public-input bond derivation](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-core/src/bond.rs), [challenge verification](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-presenced/src/orchestrator.rs), [socket admission](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-presenced/src/server.rs), [PAM handler](https://github.com/Mewplane/syauth/blob/648375e/crates/syauth-pam/src/auth.rs), [Android challenge callback](https://github.com/Mewplane/syauth/blob/648375e/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/SyauthCompanionService.kt).
+Source: [public-input bond derivation](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-core/src/bond.rs), [challenge verification](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-presenced/src/orchestrator.rs), [socket admission](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-presenced/src/server.rs), [PAM handler](https://github.com/Mewplane/syauth/blob/613d2f7/crates/syauth-pam/src/auth.rs), [Android challenge callback](https://github.com/Mewplane/syauth/blob/613d2f7/syauth-android/app/src/main/kotlin/com/sy/syauth/android/bg/SyauthCompanionService.kt).
 
 <!-- Structure: Diátaxis explanation; original prose for syauth. -->
