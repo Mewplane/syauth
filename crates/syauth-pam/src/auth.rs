@@ -1,31 +1,22 @@
 //! The `pam_sm_authenticate` body, factored out of the C-extern shell.
 //!
-//! S-008: `pam_syauth` is now a thin Unix-socket RPC client to the
-//! `syauth-presenced` daemon. The PAM module no longer drives BlueZ
-//! directly (SPEC §3 scope item #11); the daemon owns the GATT +
-//! advertise stack and the heavy crypto (signature verify, tag
-//! verify, replay defense). The PAM module's only remaining
-//! responsibilities are:
+//! `pam_syauth` asks the user's `syauth-presenced` daemon to relay a
+//! challenge to the phone, but does not trust the daemon's verdict. The
+//! daemon, its socket, and the bond store under `/var/lib/syauth` all belong
+//! to the desktop user, so any process running as that user could fake
+//! them. PAM therefore:
 //!
-//! 1. Pick a `peer_id` to challenge by reading the `bonds.toml`
-//!    pointed at by `cfg.bond_dir` (the daemon owns the bond_key +
-//!    pubkey lookup paths — the PAM module is intentionally not
-//!    re-validating them).
-//! 2. Open the daemon's Unix socket at `cfg.socket_path` with a hard
-//!    [`DAEMON_CONNECT_TIMEOUT`] budget (SPEC §4.3 "daemon-down
-//!    latency ≤ 50 ms").
-//! 3. Write a length-prefixed CBOR `Request::Challenge { peer_id,
-//!    nonce }` (the nonce is a fresh 16-byte buffer from `getrandom`;
-//!    the daemon currently generates its own nonce server-side per
-//!    SPEC §3 #6 but the PAM-side nonce keeps the wire field
-//!    non-trivial).
-//! 4. Read a length-prefixed CBOR `Response::Challenge { ok,
-//!    signature, reason }` within [`DAEMON_RESPONSE_BUDGET`].
-//! 5. Pass `response.reason` through [`outcome_reason_to_pam`] to
-//!    compute the PAM return code per SPEC §6 Failure Taxonomy.
-//! 6. Append one line to `<bond_dir>/last.log` and return.
-//!
-//! Every step is a flat early-return; no helper hides a branch.
+//! 1. Picks a bonded phone whose public key is listed in the root-owned
+//!    trust file for `PAM_USER` (see [`syauth_core::trust`]).
+//! 2. Generates the nonce and encodes the [`syauth_core::AuthContext`]
+//!    the phone displays.
+//! 3. Sends `Request::Challenge { peer_id, nonce, payload }` to the daemon
+//!    within [`DAEMON_CONNECT_TIMEOUT`] / [`DAEMON_RESPONSE_BUDGET`].
+//! 4. Grants access only if the returned Ed25519 signature verifies over
+//!    `version || nonce || payload` with the trusted public key. Other
+//!    daemon reasons map through [`outcome_reason_to_pam`] and can only
+//!    deny or defer.
+//! 5. Appends one line to `<bond_dir>/last.log`.
 
 use std::{
     fs::OpenOptions,
@@ -42,7 +33,10 @@ use std::{
 };
 
 use nix::unistd::{Gid, Uid, fchown};
-use syauth_core::{Bond, BondError, BondStatus, BondStore, NONCE_LEN};
+use syauth_core::{
+    BondStatus, BondStore, Frame, NONCE_LEN, SYAUTH_WIRE_VERSION_V1, Signature, TAG_LEN, TrustedKey, VerifyingKey, load_trusted,
+    verify_frame,
+};
 use syauth_presenced::{
     OUTCOME_REASON_BAD_SIGNATURE, OUTCOME_REASON_BUSY, OUTCOME_REASON_DENIED, OUTCOME_REASON_OK, OUTCOME_REASON_REPLAY,
     OUTCOME_REASON_RESPONSE_TIMEOUT, OUTCOME_REASON_TRANSPORT_ERROR, OUTCOME_REASON_UNKNOWN_PEER, Request, Response, read_frame_blocking,
@@ -53,6 +47,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     config::Config,
     entry::{PAM_AUTH_ERR, PAM_AUTHINFO_UNAVAIL, PAM_SUCCESS},
+    request::AuthRequest,
 };
 
 // =============================================================================
@@ -115,6 +110,22 @@ pub const REASON_NO_BONDS_CONFIGURED: &str = "no bonds configured";
 /// non-revoked peer.
 pub const REASON_NO_BONDED_PEER: &str = "no bonded peer";
 
+/// Reason recorded when no bonded phone is listed in the root-owned trust
+/// file for the user. `sudo syauth trust` fixes this.
+pub const REASON_UNTRUSTED: &str = "untrusted-phone";
+
+/// Reason recorded when the trust file or its directories are unsafe or
+/// unreadable.
+pub const REASON_TRUST_STORE_ERROR: &str = "trust-store-error";
+
+/// Reason recorded when the calling process's command line is unknown, so
+/// the phone could not show what it approves.
+pub const REASON_NO_COMMAND_LINE: &str = "no-command-line";
+
+/// Reason recorded when the request context is too long for one challenge.
+/// The phone would have to show a shortened request, so PAM falls back.
+pub const REASON_CONTEXT_TOO_LONG: &str = "context-too-long";
+
 // =============================================================================
 // AuthOutcome — the verdict the C-extern boundary maps to PAM return codes.
 // =============================================================================
@@ -127,8 +138,8 @@ pub const REASON_NO_BONDED_PEER: &str = "no bonded peer";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     /// Authentication succeeded — the daemon returned
-    /// `Response::Challenge { ok: true, reason: "ok" }`. Maps to
-    /// `PAM_SUCCESS`.
+    /// `Response::Challenge { ok: true, reason: "ok" }` with a signature
+    /// PAM verified against the trusted key. Maps to `PAM_SUCCESS`.
     Success {
         /// The hex peer id the unlock was granted against.
         peer_id: String,
@@ -202,7 +213,8 @@ impl AuthOutcome {
 /// Map a daemon `Response::Challenge::reason` string onto the PAM
 /// return-code matrix per SPEC §6 Failure Taxonomy. Every
 /// PAM-return path in this module flows through this function so the
-/// SPEC contract has a single grep target.
+/// SPEC contract has a single grep target. `ok` grants access only
+/// together with a signature [`authenticate`] verifies itself.
 ///
 /// Returns `(pam_code, static_reason)` so the caller can construct
 /// the typed [`AuthOutcome`] with a `'static`-lifetime reason
@@ -232,7 +244,7 @@ pub fn outcome_reason_to_pam(reason: &str) -> (std::ffi::c_int, &'static str) {
 // Public entry: authenticate
 // =============================================================================
 
-/// Run the syauth `pam_sm_authenticate` flow against `cfg`.
+/// Run the syauth `pam_sm_authenticate` flow against `cfg` for `request`.
 ///
 /// Returns an [`AuthOutcome`]. The caller (the C-extern shell in
 /// [`crate::entry`]) maps it to a PAM return code with
@@ -242,8 +254,8 @@ pub fn outcome_reason_to_pam(reason: &str) -> (std::ffi::c_int, &'static str) {
 /// background tasks — a single blocking Unix-socket round-trip per
 /// call.
 #[must_use]
-pub fn authenticate(cfg: &Config) -> AuthOutcome {
-    let outcome = authenticate_inner(cfg);
+pub fn authenticate(cfg: &Config, request: &AuthRequest) -> AuthOutcome {
+    let outcome = authenticate_inner(cfg, request, daemon_round_trip);
     // Best-effort audit log; failure here does not change the PAM
     // code (SPEC §6 audit is a forensic surface, not a control flow
     // surface).
@@ -251,14 +263,31 @@ pub fn authenticate(cfg: &Config) -> AuthOutcome {
     outcome
 }
 
-fn authenticate_inner(cfg: &Config) -> AuthOutcome {
-    // -- step 1: load the bond store to pick a peer_id ------------------
-    let peer_id = match resolve_peer_id(cfg) {
-        Ok(id) => id,
+fn authenticate_inner(
+    cfg: &Config,
+    request: &AuthRequest,
+    exchange: impl FnOnce(&Path, &str, &Request, Duration) -> Result<Response, AuthOutcome>,
+) -> AuthOutcome {
+    // -- step 1: a bonded phone the root-owned trust file vouches for --
+    let key = match resolve_trusted_peer(cfg, &request.user) {
+        Ok(key) => key,
         Err(outcome) => return outcome,
     };
+    let peer_id = key.peer_id();
 
-    // -- step 2: fresh nonce for the wire frame ------------------------
+    // -- step 2: fresh nonce and the context the phone shows -----------
+    if request.context.command.is_empty() {
+        return AuthOutcome::AuthInfoUnavail {
+            reason: REASON_NO_COMMAND_LINE,
+            peer_id: Some(peer_id),
+        };
+    }
+    let Some(payload) = request.context.encode() else {
+        return AuthOutcome::AuthInfoUnavail {
+            reason: REASON_CONTEXT_TOO_LONG,
+            peer_id: Some(peer_id),
+        };
+    };
     let mut nonce = [0u8; NONCE_LEN];
     if getrandom_fill(&mut nonce).is_err() {
         return AuthOutcome::AuthInfoUnavail {
@@ -266,96 +295,93 @@ fn authenticate_inner(cfg: &Config) -> AuthOutcome {
             peer_id: Some(peer_id),
         };
     }
-
-    // -- step 3: daemon round-trip --------------------------------------
-    let response = match daemon_round_trip(&cfg.socket_path, &peer_id, &nonce, cfg.auth_timeout) {
-        Ok(r) => r,
-        Err(()) => {
-            // Connect-refused / socket missing / write fail / read
-            // timeout / decode error all collapse to a single
-            // `transport-error` reason. The unit test
-            // `authenticate_falls_through_when_daemon_socket_missing`
-            // asserts wall-clock ≤ 50 ms for the connect-refused
-            // path.
-            return AuthOutcome::AuthInfoUnavail {
-                reason: OUTCOME_REASON_TRANSPORT_ERROR,
-                peer_id: Some(peer_id),
-            };
-        }
+    let challenge = Frame {
+        version: SYAUTH_WIRE_VERSION_V1,
+        nonce,
+        payload,
+        tag: [0u8; TAG_LEN],
+    };
+    let wire = Request::Challenge {
+        peer_id: peer_id.clone(),
+        nonce: nonce.to_vec(),
+        payload: challenge.payload.clone(),
     };
 
-    // -- step 4: map response.reason to PAM code -----------------------
-    match response {
-        Response::Challenge { reason, .. } => {
-            let (code, static_reason) = outcome_reason_to_pam(&reason);
-            if code == PAM_SUCCESS {
-                AuthOutcome::Success { peer_id }
-            } else if code == PAM_AUTHINFO_UNAVAIL {
-                AuthOutcome::AuthInfoUnavail {
-                    reason: static_reason,
-                    peer_id: Some(peer_id),
-                }
-            } else {
-                AuthOutcome::AuthErr {
-                    reason: static_reason,
-                    peer_id: Some(peer_id),
-                }
-            }
-        }
-        // The daemon answered with a different variant than we
-        // asked for (e.g., `Response::Reload` to a
-        // `Request::Challenge`). This is a wire-format violation —
-        // defensively map to `transport-error` so the stack falls
-        // through.
-        _ => AuthOutcome::AuthInfoUnavail {
+    // -- step 3: daemon round-trip --------------------------------------
+    let response = match exchange(&cfg.socket_path, &peer_id, &wire, cfg.auth_timeout) {
+        Ok(r) => r,
+        Err(outcome) => return outcome,
+    };
+
+    // -- step 4: the daemon may deny or defer, but only a signature over
+    //    our own challenge grants access ----------------------------------
+    let Response::Challenge { ok, signature, reason } = response else {
+        // A different variant than we asked for is a wire-format
+        // violation; fall through like any transport failure.
+        return AuthOutcome::AuthInfoUnavail {
             reason: OUTCOME_REASON_TRANSPORT_ERROR,
             peer_id: Some(peer_id),
-        },
+        };
+    };
+    let (code, static_reason) = outcome_reason_to_pam(&reason);
+    if code == PAM_SUCCESS {
+        if ok && signature_is_valid(&key, &challenge, signature.as_deref()) {
+            return AuthOutcome::Success { peer_id };
+        }
+        return AuthOutcome::AuthErr {
+            reason: OUTCOME_REASON_BAD_SIGNATURE,
+            peer_id: Some(peer_id),
+        };
     }
+    if code == PAM_AUTHINFO_UNAVAIL {
+        AuthOutcome::AuthInfoUnavail {
+            reason: static_reason,
+            peer_id: Some(peer_id),
+        }
+    } else {
+        AuthOutcome::AuthErr {
+            reason: static_reason,
+            peer_id: Some(peer_id),
+        }
+    }
+}
+
+/// Strict Ed25519 verification of the phone's signature over
+/// `version || nonce || payload` with the trusted key.
+fn signature_is_valid(key: &TrustedKey, challenge: &Frame, signature: Option<&[u8]>) -> bool {
+    let Some(bytes) = signature.and_then(|s| <[u8; 64]>::try_from(s).ok()) else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&key.pubkey) else {
+        return false;
+    };
+    verify_frame(&verifying_key, challenge, &Signature::from_bytes(&bytes)).is_ok()
 }
 
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
 
-/// Load `bonds.toml`, pick the first non-revoked peer, return its
-/// `peer_id`. Returns an `AuthOutcome` ready to bubble up on the
-/// empty-store and malformed-store paths.
-///
-/// Documented deviation from SPEC §3 scope item #13: the PAM module
-/// still reads `bonds.toml` because it needs a `peer_id` for the
-/// wire frame. The daemon owns the bond_key + pubkey paths (the
-/// PAM module no longer reads `keys/<peer_id>.bin` or verifies the
-/// signature locally). See JOURNEY-S-008 §Deviations.
-fn resolve_peer_id(cfg: &Config) -> Result<String, AuthOutcome> {
-    let store = match BondStore::load(&cfg.bonds_file_path()) {
-        Ok(s) => s,
-        Err(BondError::Io { .. }) | Err(BondError::Parse(_)) | Err(BondError::UnsupportedSchemaVersion { .. }) => {
-            return Err(AuthOutcome::AuthInfoUnavail {
-                reason: REASON_NO_BONDS_CONFIGURED,
-                peer_id: None,
-            });
-        }
-        Err(_) => {
-            return Err(AuthOutcome::AuthInfoUnavail {
-                reason: REASON_NO_BONDS_CONFIGURED,
-                peer_id: None,
-            });
-        }
-    };
-    let Some(bond) = first_bonded(&store) else {
-        return Err(AuthOutcome::AuthInfoUnavail {
-            reason: REASON_NO_BONDED_PEER,
-            peer_id: None,
-        });
-    };
-    Ok(bond.peer_id.clone())
-}
-
-/// Find the first bond whose status is `Bonded`. Returns `None` if
-/// the store is empty or every bond is revoked.
-fn first_bonded(store: &BondStore) -> Option<&Bond> {
-    store.list().iter().find(|b| matches!(b.status, BondStatus::Bonded))
+/// Pick the first trusted key for `user` whose phone is bonded in the
+/// user's bond store. The bond store only chooses among trusted keys; it
+/// can never add one.
+fn resolve_trusted_peer(cfg: &Config, user: &str) -> Result<TrustedKey, AuthOutcome> {
+    let unavailable = |reason| AuthOutcome::AuthInfoUnavail { reason, peer_id: None };
+    let store = BondStore::load(&cfg.bonds_file_path()).map_err(|_| unavailable(REASON_NO_BONDS_CONFIGURED))?;
+    let bonded: Vec<&str> = store
+        .list()
+        .iter()
+        .filter(|b| matches!(b.status, BondStatus::Bonded))
+        .map(|b| b.peer_id.as_str())
+        .collect();
+    if bonded.is_empty() {
+        return Err(unavailable(REASON_NO_BONDED_PEER));
+    }
+    let trusted = load_trusted(&cfg.trust_dir, user, cfg.trust_owner).map_err(|_| unavailable(REASON_TRUST_STORE_ERROR))?;
+    trusted
+        .into_iter()
+        .find(|key| bonded.contains(&key.peer_id().as_str()))
+        .ok_or_else(|| unavailable(REASON_UNTRUSTED))
 }
 
 /// Fill `buf` with cryptographically-random bytes via the OS RNG.
@@ -364,9 +390,16 @@ fn getrandom_fill(buf: &mut [u8]) -> Result<(), ()> {
 }
 
 /// Open the daemon's Unix socket, write one `Request::Challenge`,
-/// read one `Response`. Returns `Err(())` on any failure — the
-/// caller maps that to `OUTCOME_REASON_TRANSPORT_ERROR`.
-fn daemon_round_trip(socket_path: &Path, peer_id: &str, nonce: &[u8; NONCE_LEN], auth_timeout: Duration) -> Result<Response, ()> {
+/// read one `Response`. Any failure maps to
+/// `OUTCOME_REASON_TRANSPORT_ERROR`.
+fn daemon_round_trip(socket_path: &Path, peer_id: &str, request: &Request, auth_timeout: Duration) -> Result<Response, AuthOutcome> {
+    exchange_daemon(socket_path, request, auth_timeout).map_err(|()| AuthOutcome::AuthInfoUnavail {
+        reason: OUTCOME_REASON_TRANSPORT_ERROR,
+        peer_id: Some(peer_id.to_owned()),
+    })
+}
+
+fn exchange_daemon(socket_path: &Path, request: &Request, auth_timeout: Duration) -> Result<Response, ()> {
     let mut stream = match UnixStream::connect_addr_from_path(socket_path) {
         Ok(s) => s,
         Err(_) => return Err(()),
@@ -377,11 +410,7 @@ fn daemon_round_trip(socket_path: &Path, peer_id: &str, nonce: &[u8; NONCE_LEN],
     if stream.set_read_timeout(Some(auth_timeout.min(DAEMON_RESPONSE_BUDGET))).is_err() {
         return Err(());
     }
-    let request = Request::Challenge {
-        peer_id: peer_id.to_owned(),
-        nonce: nonce.to_vec(),
-    };
-    if write_frame_blocking(&mut stream, &request).is_err() {
+    if write_frame_blocking(&mut stream, request).is_err() {
         return Err(());
     }
     read_frame_blocking::<_, Response>(&mut stream).map_err(|_| ())
@@ -466,105 +495,103 @@ mod tests {
     // Journey: specs/journeys/JOURNEY-S-008-pam-unix-socket-client.md
 
     use std::{
-        io::Read as _,
-        os::unix::net::UnixListener,
-        path::PathBuf,
-        sync::mpsc as stdmpsc,
+        os::unix::{fs::PermissionsExt as _, net::UnixListener},
         thread,
-        time::{Duration, Instant},
+        time::Instant,
     };
 
-    use syauth_core::{Bond, BondStatus, BondStore, SIGNATURE_LEN, peer_id_from_pubkey};
+    use syauth_core::{AuthContext, Bond, BondStatus, BondStore, SigningKey, TrustedKey, peer_id_from_pubkey, save_trusted, sign_frame};
     use syauth_presenced::{Request, Response};
 
     use super::*;
 
-    // ---- helpers: a tiny in-process mock daemon ------------------------------
+    const PHONE_SEED: [u8; 32] = [0x42; 32];
+    const ATTACKER_SEED: [u8; 32] = [0x66; 32];
 
-    /// `MockDaemonHandle` binds a `UnixListener` on the supplied path,
-    /// accepts one connection, decodes one [`Request::Challenge`],
-    /// writes back a canned [`Response::Challenge`] whose `reason`
-    /// field is `canned_reason`, and exits. The handle's `Drop`
-    /// joins the thread so the test ordering is deterministic.
-    struct MockDaemonHandle {
-        thread: Option<thread::JoinHandle<()>>,
-        _stop: stdmpsc::Sender<()>,
+    fn phone() -> SigningKey {
+        SigningKey::from_bytes(&PHONE_SEED)
     }
 
-    impl MockDaemonHandle {
-        fn new(socket_path: PathBuf, canned_reason: &'static str, ok: bool, include_signature: bool) -> Self {
-            let listener = UnixListener::bind(&socket_path).expect("bind mock daemon listener");
-            listener.set_nonblocking(false).expect("set blocking");
-            let (tx, _rx) = stdmpsc::channel::<()>();
-            let handle = thread::spawn(move || {
-                let _ = listener.set_nonblocking(false);
-                if let Ok((mut stream, _addr)) = listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                    if let Ok(req) = syauth_presenced::read_frame_blocking::<_, Request>(&mut stream) {
-                        let _ = req;
-                        let signature = if include_signature { Some(vec![0xAA; SIGNATURE_LEN]) } else { None };
-                        let resp = Response::Challenge {
-                            ok,
-                            signature,
-                            reason: canned_reason.to_owned(),
-                        };
-                        let _ = syauth_presenced::write_frame_blocking(&mut stream, &resp);
-                        // Brief read to flush write before close.
-                        let mut buf = [0u8; 1];
-                        let _ = stream.read(&mut buf);
-                    }
-                }
-            });
-            Self {
-                thread: Some(handle),
-                _stop: tx,
-            }
-        }
-    }
-
-    impl Drop for MockDaemonHandle {
-        fn drop(&mut self) {
-            if let Some(h) = self.thread.take() {
-                let _ = h.join();
-            }
+    fn request() -> AuthRequest {
+        AuthRequest {
+            user: "alice".into(),
+            context: AuthContext {
+                service: "sudo".into(),
+                user: "alice".into(),
+                tty: "/dev/pts/0".into(),
+                command: "sudo true".into(),
+            },
         }
     }
 
     /// Tempdir with 0o700 permissions. `BondStore::save` refuses
-    /// looser parent perms (SPEC §4.4) so unit tests must chmod the
-    /// tempdir before writing.
+    /// looser parent perms (SPEC §4.4).
     fn make_tempdir_0o700() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut perm = std::fs::metadata(tmp.path()).expect("stat").permissions();
-        perm.set_mode(0o700);
-        std::fs::set_permissions(tmp.path(), perm).expect("chmod tempdir");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod tempdir");
         tmp
     }
 
-    /// Build a tempdir-backed `Config` with one Bonded peer in
-    /// `bonds.toml` and a tempdir-local socket path the mock daemon
-    /// can bind.
-    fn config_with_one_bonded(tmp: &tempfile::TempDir) -> (Config, String) {
-        let pubkey = [0x42u8; 32];
-        let peer_id = peer_id_from_pubkey(&pubkey);
-        let mut store = BondStore::empty();
-        store
-            .add(Bond {
-                peer_id: peer_id.clone(),
-                pubkey,
-                name: "test".to_string(),
-                created_at: OffsetDateTime::now_utc(),
-                status: BondStatus::Bonded,
-            })
-            .expect("add bond");
-        store.save(&tmp.path().join("bonds.toml")).expect("save bonds");
-        let cfg = Config::for_tests(tmp.path()).with_socket_path(tmp.path().join("auth.sock"));
-        (cfg, peer_id)
+    fn bond(pubkey: [u8; 32], status: BondStatus) -> Bond {
+        Bond {
+            peer_id: peer_id_from_pubkey(&pubkey),
+            pubkey,
+            name: "test".to_string(),
+            created_at: OffsetDateTime::now_utc(),
+            status,
+        }
     }
 
-    /// Sanity: AuthOutcome maps to the documented PAM return codes.
+    /// One bonded phone, optionally trusted for `alice`.
+    fn setup(tmp: &tempfile::TempDir, trusted: bool) -> (Config, String) {
+        let pubkey = phone().verifying_key().to_bytes();
+        let mut store = BondStore::empty();
+        store.add(bond(pubkey, BondStatus::Bonded)).expect("add bond");
+        store.save(&tmp.path().join("bonds.toml")).expect("save bonds");
+        let cfg = Config::for_tests(tmp.path()).with_socket_path(tmp.path().join("auth.sock"));
+        let keys = if trusted {
+            vec![TrustedKey {
+                pubkey,
+                name: "phone".into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        save_trusted(&cfg.trust_dir, "alice", &keys).expect("save trust");
+        (cfg, peer_id_from_pubkey(&pubkey))
+    }
+
+    /// Run [`authenticate_inner`] against a fake daemon that answers each
+    /// challenge with `answer`.
+    fn run(cfg: &Config, answer: impl FnOnce(&Request) -> Response) -> AuthOutcome {
+        authenticate_inner(cfg, &request(), |_, _, challenge, _| Ok(answer(challenge)))
+    }
+
+    fn signed_by(key: &SigningKey, challenge: &Request) -> Response {
+        let Request::Challenge { nonce, payload, .. } = challenge else {
+            panic!("expected a challenge");
+        };
+        let frame = Frame {
+            version: SYAUTH_WIRE_VERSION_V1,
+            nonce: nonce.as_slice().try_into().expect("nonce"),
+            payload: payload.clone(),
+            tag: [0; TAG_LEN],
+        };
+        Response::Challenge {
+            ok: true,
+            signature: Some(sign_frame(key, &frame).expect("sign").to_bytes().to_vec()),
+            reason: OUTCOME_REASON_OK.into(),
+        }
+    }
+
+    fn reply(reason: &str) -> Response {
+        Response::Challenge {
+            ok: false,
+            signature: None,
+            reason: reason.into(),
+        }
+    }
+
     #[test]
     fn auth_outcome_maps_to_correct_pam_codes() {
         let s = AuthOutcome::Success {
@@ -596,7 +623,6 @@ mod tests {
         assert_eq!(outcome_reason_to_pam(OUTCOME_REASON_UNKNOWN_PEER).0, PAM_AUTHINFO_UNAVAIL);
         assert_eq!(outcome_reason_to_pam(OUTCOME_REASON_TRANSPORT_ERROR).0, PAM_AUTHINFO_UNAVAIL);
         assert_eq!(outcome_reason_to_pam(OUTCOME_REASON_ADAPTER_MISSING).0, PAM_AUTHINFO_UNAVAIL);
-        // Defensive: unknown reason fails closed.
         assert_eq!(outcome_reason_to_pam("future-version-skew").0, PAM_AUTH_ERR);
     }
 
@@ -604,18 +630,12 @@ mod tests {
     #[test]
     fn authenticate_falls_through_when_daemon_socket_missing() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        // Point at a path that definitely does not exist.
+        let (cfg, _) = setup(&tmp, true);
         let cfg = cfg.with_socket_path(tmp.path().join("nonexistent-syauth.sock"));
         let started = Instant::now();
-        let outcome = authenticate(&cfg);
+        let outcome = authenticate(&cfg, &request());
         let elapsed = started.elapsed();
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => {
-                assert_eq!(*reason, OUTCOME_REASON_TRANSPORT_ERROR);
-            }
-            other => panic!("expected AuthInfoUnavail(transport-error), got {other:?}"),
-        }
+        assert_eq!(outcome.reason(), OUTCOME_REASON_TRANSPORT_ERROR);
         assert_eq!(outcome.to_pam_code(), PAM_AUTHINFO_UNAVAIL);
         assert!(
             elapsed <= DAEMON_CONNECT_TIMEOUT + DAEMON_FAST_FAIL_SLACK,
@@ -624,164 +644,202 @@ mod tests {
         );
     }
 
-    /// TC-02: mock daemon replies `ok` → `PAM_SUCCESS`.
+    /// Full socket round-trip: a daemon relaying the trusted phone's
+    /// signature over PAM's challenge grants access.
     #[test]
-    fn authenticate_returns_success_on_daemon_ok() {
+    fn authenticate_succeeds_over_the_socket_with_a_valid_signature() {
         let tmp = make_tempdir_0o700();
-        let (cfg, peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_OK, true, true);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::Success { peer_id: got } => assert_eq!(*got, peer_id),
-            other => panic!("expected Success, got {other:?}"),
-        }
-        assert_eq!(outcome.to_pam_code(), PAM_SUCCESS);
+        let (cfg, peer_id) = setup(&tmp, true);
+        let listener = UnixListener::bind(&cfg.socket_path).expect("bind");
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let challenge: Request = read_frame_blocking(&mut stream).expect("request");
+            write_frame_blocking(&mut stream, &signed_by(&phone(), &challenge)).expect("reply");
+            challenge
+        });
+        let outcome = authenticate(&cfg, &request());
+        let challenge = daemon.join().expect("daemon");
+        assert_eq!(outcome, AuthOutcome::Success { peer_id: peer_id.clone() });
+        let Request::Challenge {
+            peer_id: sent, payload, ..
+        } = challenge
+        else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(sent, peer_id);
+        assert_eq!(Some(payload), request().context.encode());
     }
 
-    /// TC-03: mock daemon replies `busy` → `PAM_AUTHINFO_UNAVAIL`.
+    /// The forum-reported attack: a process running as the user replaces
+    /// the daemon and answers "ok" without a valid phone signature.
     #[test]
-    fn authenticate_maps_busy_to_authinfo_unavail() {
+    fn a_daemon_claiming_ok_without_a_valid_signature_is_rejected() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_BUSY, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_BUSY),
-            other => panic!("expected AuthInfoUnavail(busy), got {other:?}"),
+        let (cfg, _) = setup(&tmp, true);
+        for forged in [
+            Response::Challenge {
+                ok: true,
+                signature: None,
+                reason: OUTCOME_REASON_OK.into(),
+            },
+            Response::Challenge {
+                ok: true,
+                signature: Some(vec![0xAA; 64]),
+                reason: OUTCOME_REASON_OK.into(),
+            },
+        ] {
+            let outcome = run(&cfg, |_| forged);
+            assert_eq!(outcome.reason(), OUTCOME_REASON_BAD_SIGNATURE);
+            assert_eq!(outcome.to_pam_code(), PAM_AUTH_ERR);
         }
+    }
+
+    #[test]
+    fn a_signature_from_an_untrusted_key_is_rejected() {
+        let tmp = make_tempdir_0o700();
+        let (cfg, _) = setup(&tmp, true);
+        let outcome = run(&cfg, |c| signed_by(&SigningKey::from_bytes(&ATTACKER_SEED), c));
+        assert_eq!(outcome.reason(), OUTCOME_REASON_BAD_SIGNATURE);
+    }
+
+    /// A phone approval for a different request (another nonce or
+    /// command) cannot be replayed into this one.
+    #[test]
+    fn a_signature_over_another_challenge_is_rejected() {
+        let tmp = make_tempdir_0o700();
+        let (cfg, peer_id) = setup(&tmp, true);
+        let outcome = run(&cfg, |_| {
+            signed_by(
+                &phone(),
+                &Request::Challenge {
+                    peer_id,
+                    nonce: vec![0; NONCE_LEN],
+                    payload: b"syauth-ctx/1\ncommand=ls".to_vec(),
+                },
+            )
+        });
+        assert_eq!(outcome.reason(), OUTCOME_REASON_BAD_SIGNATURE);
+    }
+
+    #[test]
+    fn a_valid_signature_without_ok_is_rejected() {
+        let tmp = make_tempdir_0o700();
+        let (cfg, _) = setup(&tmp, true);
+        let outcome = run(&cfg, |c| match signed_by(&phone(), c) {
+            Response::Challenge { signature, reason, .. } => Response::Challenge {
+                ok: false,
+                signature,
+                reason,
+            },
+            other => other,
+        });
+        assert_eq!(outcome.to_pam_code(), PAM_AUTH_ERR);
+    }
+
+    /// A user-writable bond store cannot introduce a key: a bonded phone
+    /// missing from the root-owned trust file is never challenged.
+    #[test]
+    fn an_untrusted_bonded_phone_is_not_challenged() {
+        let tmp = make_tempdir_0o700();
+        let (cfg, _) = setup(&tmp, false);
+        let outcome = authenticate_inner(&cfg, &request(), |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_UNTRUSTED);
         assert_eq!(outcome.to_pam_code(), PAM_AUTHINFO_UNAVAIL);
     }
 
-    /// TC-04: mock daemon replies `replay` → `PAM_AUTH_ERR`.
+    /// A command too long to show in full is never sent for approval.
     #[test]
-    fn authenticate_maps_replay_to_auth_err() {
+    fn an_overlong_context_falls_back_without_contacting_the_daemon() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_REPLAY, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_REPLAY),
-            other => panic!("expected AuthErr(replay), got {other:?}"),
-        }
-        assert_eq!(outcome.to_pam_code(), PAM_AUTH_ERR);
+        let (cfg, _) = setup(&tmp, true);
+        let mut long = request();
+        long.context.command = format!("sudo sh -c '{}'", "x".repeat(syauth_core::MAX_CONTEXT_LEN));
+        let outcome = authenticate_inner(&cfg, &long, |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_CONTEXT_TOO_LONG);
+        assert_eq!(outcome.to_pam_code(), PAM_AUTHINFO_UNAVAIL);
     }
 
-    /// TC-05: bad-signature → AUTH_ERR.
+    /// An unreadable command line is never approved as an empty one.
     #[test]
-    fn authenticate_maps_bad_signature_to_auth_err() {
+    fn an_unknown_command_line_falls_back_without_contacting_the_daemon() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_BAD_SIGNATURE, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_BAD_SIGNATURE),
-            other => panic!("expected AuthErr(bad-signature), got {other:?}"),
-        }
+        let (cfg, _) = setup(&tmp, true);
+        let mut unknown = request();
+        unknown.context.command.clear();
+        let outcome = authenticate_inner(&cfg, &unknown, |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_NO_COMMAND_LINE);
+        assert_eq!(outcome.to_pam_code(), PAM_AUTHINFO_UNAVAIL);
     }
 
-    /// TC-06: denied → AUTH_ERR.
     #[test]
-    fn authenticate_maps_denied_to_auth_err() {
+    fn a_trust_file_for_another_user_does_not_apply() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_DENIED, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthErr { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_DENIED),
-            other => panic!("expected AuthErr(denied), got {other:?}"),
-        }
+        let (cfg, _) = setup(&tmp, true);
+        let mut other = request();
+        other.user = "bob".into();
+        let outcome = authenticate_inner(&cfg, &other, |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_UNTRUSTED);
     }
 
-    /// TC-07: response-timeout → AUTHINFO_UNAVAIL.
     #[test]
-    fn authenticate_maps_response_timeout_to_authinfo_unavail() {
+    fn a_writable_trust_directory_disables_phone_unlock() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_RESPONSE_TIMEOUT, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_RESPONSE_TIMEOUT),
-            other => panic!("expected AuthInfoUnavail(response-timeout), got {other:?}"),
-        }
+        let (cfg, _) = setup(&tmp, true);
+        std::fs::set_permissions(&cfg.trust_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let outcome = authenticate_inner(&cfg, &request(), |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_TRUST_STORE_ERROR);
     }
 
-    /// TC-08: offline → AUTHINFO_UNAVAIL.
     #[test]
-    fn authenticate_maps_offline_to_authinfo_unavail() {
+    fn a_trusted_but_revoked_phone_is_not_challenged() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_OFFLINE, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_OFFLINE),
-            other => panic!("expected AuthInfoUnavail(offline), got {other:?}"),
-        }
+        let (cfg, _) = setup(&tmp, true);
+        let mut store = BondStore::empty();
+        let revoked = BondStatus::Revoked { reason: "lost".into() };
+        store.add(bond(phone().verifying_key().to_bytes(), revoked)).expect("add");
+        store.save(&cfg.bonds_file_path()).expect("save");
+        let outcome = authenticate_inner(&cfg, &request(), |_, _, _, _| panic!("must not contact the daemon"));
+        assert_eq!(outcome.reason(), REASON_NO_BONDED_PEER);
     }
 
-    /// TC-09: unknown-peer → AUTHINFO_UNAVAIL.
+    /// TC-03..TC-11: daemon reasons other than `ok` deny or defer.
     #[test]
-    fn authenticate_maps_unknown_peer_to_authinfo_unavail() {
+    fn daemon_reasons_map_to_the_failure_taxonomy() {
         let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_UNKNOWN_PEER, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_UNKNOWN_PEER),
-            other => panic!("expected AuthInfoUnavail(unknown-peer), got {other:?}"),
+        let (cfg, _) = setup(&tmp, true);
+        for (reason, code) in [
+            (OUTCOME_REASON_BUSY, PAM_AUTHINFO_UNAVAIL),
+            (OUTCOME_REASON_REPLAY, PAM_AUTH_ERR),
+            (OUTCOME_REASON_BAD_SIGNATURE, PAM_AUTH_ERR),
+            (OUTCOME_REASON_DENIED, PAM_AUTH_ERR),
+            (OUTCOME_REASON_RESPONSE_TIMEOUT, PAM_AUTHINFO_UNAVAIL),
+            (OUTCOME_REASON_OFFLINE, PAM_AUTHINFO_UNAVAIL),
+            (OUTCOME_REASON_UNKNOWN_PEER, PAM_AUTHINFO_UNAVAIL),
+            (OUTCOME_REASON_TRANSPORT_ERROR, PAM_AUTHINFO_UNAVAIL),
+            ("future-version-skew", PAM_AUTH_ERR),
+        ] {
+            let outcome = run(&cfg, |_| reply(reason));
+            assert_eq!(outcome.to_pam_code(), code, "{reason}");
         }
     }
 
-    /// TC-10: transport-error → AUTHINFO_UNAVAIL.
-    #[test]
-    fn authenticate_maps_transport_error_to_authinfo_unavail() {
-        let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), OUTCOME_REASON_TRANSPORT_ERROR, false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(*reason, OUTCOME_REASON_TRANSPORT_ERROR),
-            other => panic!("expected AuthInfoUnavail(transport-error), got {other:?}"),
-        }
-    }
-
-    /// TC-11: unknown reason → AUTH_ERR (defensive).
-    #[test]
-    fn authenticate_maps_unknown_reason_defensively_to_auth_err() {
-        let tmp = make_tempdir_0o700();
-        let (cfg, _peer_id) = config_with_one_bonded(&tmp);
-        let _daemon = MockDaemonHandle::new(cfg.socket_path.clone(), "future-version-skew", false, false);
-        let outcome = authenticate(&cfg);
-        match &outcome {
-            AuthOutcome::AuthErr { .. } => {}
-            other => panic!("expected AuthErr (defensive), got {other:?}"),
-        }
-        assert_eq!(outcome.to_pam_code(), PAM_AUTH_ERR);
-    }
-
-    /// Empty bond store (no file at all) → AuthInfoUnavail("no
-    /// bonded peer"). BondStore::load returns Ok(empty) on ENOENT.
+    /// Empty bond store (no file at all) → AuthInfoUnavail("no bonded peer").
     #[test]
     fn missing_bonds_file_returns_no_bonded_peer() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = make_tempdir_0o700();
         let cfg = Config::for_tests(tmp.path());
-        let outcome = authenticate(&cfg);
-        match outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(reason, REASON_NO_BONDED_PEER),
-            other => panic!("expected AuthInfoUnavail, got {other:?}"),
-        }
+        let outcome = authenticate(&cfg, &request());
+        assert_eq!(outcome.reason(), REASON_NO_BONDED_PEER);
     }
 
     /// Malformed bonds.toml → AuthInfoUnavail("no bonds configured").
     #[test]
     fn malformed_bonds_file_returns_no_bonds_configured() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = make_tempdir_0o700();
         std::fs::write(tmp.path().join("bonds.toml"), b"not valid toml @@@@").expect("write");
         let cfg = Config::for_tests(tmp.path());
-        let outcome = authenticate(&cfg);
-        match outcome {
-            AuthOutcome::AuthInfoUnavail { reason, .. } => assert_eq!(reason, REASON_NO_BONDS_CONFIGURED),
-            other => panic!("expected AuthInfoUnavail, got {other:?}"),
-        }
+        let outcome = authenticate(&cfg, &request());
+        assert_eq!(outcome.reason(), REASON_NO_BONDS_CONFIGURED);
     }
 
     /// last_log: success writes the success verb + peer id.
@@ -794,12 +852,10 @@ mod tests {
         };
         append_last_log(&cfg, &outcome).expect("append ok");
         // BUG-20261108-audit-ownership: a PAM-first log stays private.
-        use std::os::unix::fs::MetadataExt as _;
         assert_eq!(std::fs::metadata(cfg.last_log_path()).expect("stat").mode() & 0o777, 0o600);
         let content = std::fs::read_to_string(cfg.last_log_path()).expect("read");
         assert!(content.contains(" success deadbeef"), "got: {content}");
-        let lines: Vec<_> = content.lines().collect();
-        assert_eq!(lines.len(), 1);
+        assert_eq!(content.lines().count(), 1);
     }
 
     /// last_log: failure with unknown peer writes the unknown placeholder.
@@ -829,63 +885,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(target).expect("read target"), "original\n");
     }
 
-    /// first_bonded prefers the first non-revoked peer.
-    #[test]
-    fn first_bonded_picks_first_bonded_peer() {
-        let mut store = BondStore::empty();
-        let pubkey_a = [1u8; 32];
-        let pubkey_b = [2u8; 32];
-        let id_a = peer_id_from_pubkey(&pubkey_a);
-        let id_b = peer_id_from_pubkey(&pubkey_b);
-        store
-            .add(Bond {
-                peer_id: id_a.clone(),
-                pubkey: pubkey_a,
-                name: "A".to_string(),
-                created_at: OffsetDateTime::now_utc(),
-                status: BondStatus::Revoked {
-                    reason: "test".to_string(),
-                },
-            })
-            .expect("add");
-        store
-            .add(Bond {
-                peer_id: id_b.clone(),
-                pubkey: pubkey_b,
-                name: "B".to_string(),
-                created_at: OffsetDateTime::now_utc(),
-                status: BondStatus::Bonded,
-            })
-            .expect("add");
-        let picked = first_bonded(&store).expect("must find bonded");
-        assert_eq!(picked.peer_id, id_b);
-    }
-
-    /// first_bonded returns None when every bond is revoked.
-    #[test]
-    fn first_bonded_returns_none_when_all_revoked() {
-        let mut store = BondStore::empty();
-        let pubkey = [3u8; 32];
-        store
-            .add(Bond {
-                peer_id: peer_id_from_pubkey(&pubkey),
-                pubkey,
-                name: "X".to_string(),
-                created_at: OffsetDateTime::now_utc(),
-                status: BondStatus::Revoked {
-                    reason: "test".to_string(),
-                },
-            })
-            .expect("add");
-        assert!(first_bonded(&store).is_none());
-    }
-
     /// `Config::from_pam_argv` recognises `socket=<path>`.
     #[test]
     fn pam_argv_socket_override_round_trips() {
-        let argv = ["socket=/var/run/syauth-test.sock"];
-        let cfg = Config::from_pam_argv(&argv);
+        let cfg = Config::from_pam_argv(&["socket=/var/run/syauth-test.sock"]);
         assert_eq!(cfg.socket_path, std::path::PathBuf::from("/var/run/syauth-test.sock"));
+    }
+
+    /// Production requires a root-owned trust store.
+    #[test]
+    fn production_config_requires_root_owned_trust_store() {
+        let cfg = Config::from_pam_argv(&[]);
+        assert_eq!(cfg.trust_owner, 0);
+        assert_eq!(cfg.trust_dir, std::path::PathBuf::from(syauth_core::DEFAULT_TRUST_DIR));
     }
 
     /// Sanity: the constants we ship are the values the SPEC pins.

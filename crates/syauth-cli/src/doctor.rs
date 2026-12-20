@@ -151,6 +151,10 @@ pub struct DoctorOpts {
     #[arg(long, default_value = DEFAULT_AUDIT_LOG_FILE)]
     pub audit_log: PathBuf,
 
+    /// Root-owned trust directory PAM reads (tests only).
+    #[arg(long, default_value = syauth_core::DEFAULT_TRUST_DIR, hide = true)]
+    pub trust_dir: PathBuf,
+
     /// Emit the probe data as a typed JSON object via
     /// `serde_json::to_string_pretty`. Same schema as the greppable
     /// output, different surface for tooling.
@@ -281,6 +285,11 @@ pub struct DoctorReport {
     pub last_log_tail: Vec<String>,
     /// XDG_RUNTIME_DIR env probe.
     pub xdg_runtime_dir: XdgRuntimeDirReport,
+    /// Bonded phones PAM ignores because the root-owned trust file does
+    /// not list them for this user.
+    pub untrusted_phones: Vec<String>,
+    /// Why the trust file could not be read, if it could not.
+    pub trust_store_error: Option<String>,
     /// Summary token: `"ok" | "warn" | "fail"`.
     pub summary: String,
 }
@@ -339,7 +348,11 @@ pub fn build_report(opts: &DoctorOpts) -> DoctorReport {
         probe_systemctl()
     };
     let last_log_tail = probe_audit_log_tail(&opts.audit_log);
-    let summary = compute_summary(&daemon, &bonds_file, &keys, &xdg);
+    let (untrusted_phones, trust_store_error) = probe_trust(&opts.bonds_file, &opts.trust_dir);
+    let mut summary = compute_summary(&daemon, &bonds_file, &keys, &xdg);
+    if summary == SUMMARY_OK && (!untrusted_phones.is_empty() || trust_store_error.is_some()) {
+        summary = SUMMARY_WARN.to_owned();
+    }
     DoctorReport {
         daemon_socket,
         daemon,
@@ -349,8 +362,38 @@ pub fn build_report(opts: &DoctorOpts) -> DoctorReport {
         systemctl,
         last_log_tail,
         xdg_runtime_dir: xdg,
+        untrusted_phones,
+        trust_store_error,
         summary,
     }
+}
+
+/// Bonded phones missing from the invoking user's trust file, or the
+/// reason the trust file is unusable. PAM requires the file and its
+/// directories to be root-owned; the doctor applies the same check.
+fn probe_trust(bonds_file: &Path, trust_dir: &Path) -> (Vec<String>, Option<String>) {
+    let Ok(store) = BondStore::load(bonds_file) else {
+        return (Vec::new(), None);
+    };
+    let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid()) else {
+        return (Vec::new(), Some("cannot resolve the current user".to_owned()));
+    };
+    let owner = if trust_dir == Path::new(syauth_core::DEFAULT_TRUST_DIR) {
+        0
+    } else {
+        nix::unistd::geteuid().as_raw()
+    };
+    let trusted = match syauth_core::load_trusted(trust_dir, &user.name, owner) {
+        Ok(keys) => keys,
+        Err(err) => return (Vec::new(), Some(err.to_string())),
+    };
+    let untrusted = store
+        .list()
+        .iter()
+        .filter(|b| !b.is_revoked() && !trusted.iter().any(|k| k.pubkey == b.pubkey))
+        .map(|b| b.peer_id.clone())
+        .collect();
+    (untrusted, None)
 }
 
 // =============================================================================
@@ -681,6 +724,12 @@ pub fn write_keyvalue(writer: &mut dyn Write, report: &DoctorReport) -> Result<(
         writeln!(writer, "last_log_tail_{i}={line}")?;
     }
     write_xdg_runtime_dir(writer, &report.xdg_runtime_dir)?;
+    for peer_id in &report.untrusted_phones {
+        writeln!(writer, "untrusted_phone_{peer_id}=re-pair with `syauth pair --force`")?;
+    }
+    if let Some(error) = &report.trust_store_error {
+        writeln!(writer, "trust_store=error: {error}")?;
+    }
     writeln!(writer, "doctor={}", report.summary)?;
     Ok(())
 }
@@ -848,6 +897,43 @@ mod tests {
     }
 
     #[test]
+    fn probe_trust_lists_bonded_phones_pam_would_ignore() {
+        let td = TempDir::new().expect("tempdir");
+        fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        let pubkey = [9u8; 32];
+        let mut store = BondStore::empty();
+        store
+            .add(syauth_core::Bond {
+                peer_id: syauth_core::peer_id_from_pubkey(&pubkey),
+                pubkey,
+                name: "Pixel".into(),
+                created_at: time::OffsetDateTime::now_utc(),
+                status: syauth_core::BondStatus::Bonded,
+            })
+            .expect("add");
+        let bonds = td.path().join("bonds.toml");
+        store.save(&bonds).expect("save");
+        let trust_dir = td.path().join("trusted");
+        let (untrusted, error) = probe_trust(&bonds, &trust_dir);
+        assert_eq!(untrusted, vec![syauth_core::peer_id_from_pubkey(&pubkey)]);
+        assert_eq!(error, None);
+        let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .expect("lookup")
+            .expect("user")
+            .name;
+        syauth_core::save_trusted(
+            &trust_dir,
+            &user,
+            &[syauth_core::TrustedKey {
+                pubkey,
+                name: "Pixel".into(),
+            }],
+        )
+        .expect("trust");
+        assert_eq!(probe_trust(&bonds, &trust_dir), (Vec::new(), None));
+    }
+
+    #[test]
     fn probe_audit_log_tail_caps_at_ten() {
         let td = TempDir::new().expect("tempdir");
         let path = td.path().join("last.log");
@@ -886,6 +972,8 @@ mod tests {
                 set: true,
                 value: PathBuf::from("/run/user/1000"),
             },
+            untrusted_phones: vec![],
+            trust_store_error: None,
             summary: SUMMARY_FAIL.to_owned(),
         };
         let mut buf = Vec::new();

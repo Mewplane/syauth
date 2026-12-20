@@ -988,6 +988,9 @@ struct FakeState {
     /// means "the response never arrived" — the fake returns
     /// `PeripheralError::ResponseTimeout` after the deadline.
     response_queue: HashMap<String, std::collections::VecDeque<Vec<u8>>>,
+    /// When set, every challenge is answered with a signature from this
+    /// key, like a phone that approves every request.
+    auto_sign: Option<syauth_core::SigningKey>,
 }
 
 /// Radio-free `Peripheral` for tests and CI.
@@ -1066,6 +1069,13 @@ impl FakePeripheral {
         state.response_queue.entry(peer_id.to_owned()).or_default().push_back(bytes);
     }
 
+    /// Answer every later challenge with a signature from `key` over the
+    /// challenge body, so end-to-end tests can check that the signature
+    /// covers the nonce and payload the caller chose.
+    pub fn set_auto_sign(&self, key: syauth_core::SigningKey) {
+        self.lock_state().auto_sign = Some(key);
+    }
+
     /// Acquire the inner lock, transparently recovering from any
     /// poisoning. Used by the trait methods so they never propagate a
     /// `PoisonError` outside the fake.
@@ -1140,6 +1150,13 @@ impl Peripheral for FakePeripheral {
             });
         }
         state.notify_calls.push((peer_id.to_owned(), frame.to_vec()));
+        if let Some(key) = &state.auto_sign
+            && let Ok(challenge) = syauth_core::Frame::decode(frame)
+            && let Ok(signature) = syauth_core::sign_frame(key, &challenge)
+        {
+            let bytes = signature.to_bytes().to_vec();
+            state.response_queue.entry(peer_id.to_owned()).or_default().push_back(bytes);
+        }
         Ok(())
     }
 

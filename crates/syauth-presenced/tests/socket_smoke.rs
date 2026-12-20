@@ -87,7 +87,6 @@ impl Daemon {
             // (`reason="not-implemented"`) on this path so the
             // existing assertions stay green.
             orchestrator: None,
-            test_fixed_nonce: None,
             started_at: None,
         };
         let handle = tokio::spawn(async move {
@@ -141,6 +140,7 @@ async fn send_challenge(stream: &mut UnixStream) -> Result<(), syauth_presenced:
     let request = Request::Challenge {
         peer_id: "test-peer".to_string(),
         nonce: TEST_NONCE.to_vec(),
+        payload: Vec::new(),
     };
     write_frame(stream, &request).await
 }

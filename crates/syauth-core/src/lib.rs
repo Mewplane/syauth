@@ -21,16 +21,19 @@
 #![deny(unsafe_code)]
 
 pub mod bond;
+pub mod context;
 pub mod frame;
 pub mod mac;
 pub mod replay;
 pub mod secrets;
 pub mod sign;
+pub mod trust;
 
 pub use bond::{
     BOND_DIR_MODE, BOND_FILE_MODE, BOND_HKDF_INFO_V1, BOND_KEY_DERIVED_BYTES, BOND_SCHEMA_VERSION_LATEST, Bond, BondError, BondStatus,
     BondStore, PEER_ID_BLAKE3_BYTES, bond_key_from_pubkeys, peer_id_from_pubkey,
 };
+pub use context::{AuthContext, CONTEXT_MAGIC, MAX_CONTEXT_LEN};
 pub use frame::{
     Frame, FrameError, HEADER_LEN, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MIN_FRAME_LEN, NONCE_LEN, NONCE_OFFSET, PAYLOAD_OFFSET,
     SYAUTH_WIRE_VERSION_V1, TAG_LEN, VERSION_LEN, VERSION_OFFSET,
@@ -43,3 +46,4 @@ pub use secrets::{
     detect_with_logger,
 };
 pub use sign::{SIGNATURE_LEN, SIGNED_MESSAGE_PREFIX_LEN, Signature, SigningKey, VerifyError, VerifyingKey, sign_frame, verify_frame};
+pub use trust::{DEFAULT_TRUST_DIR, TrustError, TrustedKey, load_trusted, save_trusted, trust_file_path};

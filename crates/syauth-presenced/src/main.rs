@@ -82,13 +82,11 @@ struct Cli {
     /// only when `--peripheral=fake` is set.
     #[arg(long = "inject-response", value_name = "PEER_ID:HEX", hide = true)]
     inject_response: Vec<String>,
-    /// Force the orchestrator's challenge nonce to a deterministic
-    /// hex value (test-only). 32 hex chars → 16 bytes. Lets the
-    /// integration test sign a response whose nonce matches the
-    /// orchestrator's challenge frame so the daemon's verifier
-    /// returns `ok`.
-    #[arg(long = "test-fixed-nonce", value_name = "HEX", hide = true)]
-    test_fixed_nonce: Option<String>,
+    /// Answer every fake-peripheral challenge with a signature from
+    /// this hex-encoded 32-byte Ed25519 seed (test-only), like a phone
+    /// that approves every request.
+    #[arg(long = "test-sign-seed", value_name = "HEX", hide = true)]
+    test_sign_seed: Option<String>,
 }
 
 /// `--peripheral=real` selects production BlueZ.
@@ -198,17 +196,14 @@ fn build_config(cli: &Cli) -> Result<Config> {
             bytes,
         });
     }
-    let test_fixed_nonce = match cli.test_fixed_nonce.as_deref() {
+    let test_sign_seed = match cli.test_sign_seed.as_deref() {
         Some(hex_str) => {
-            let bytes = hex::decode(hex_str).with_context(|| format!("--test-fixed-nonce hex decode failed: {hex_str}"))?;
-            let arr: [u8; syauth_core::NONCE_LEN] = bytes.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "--test-fixed-nonce must decode to {} bytes, got {}",
-                    syauth_core::NONCE_LEN,
-                    bytes.len()
-                )
-            })?;
-            Some(arr)
+            let bytes = hex::decode(hex_str).with_context(|| format!("--test-sign-seed hex decode failed: {hex_str}"))?;
+            let seed: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("--test-sign-seed must decode to 32 bytes, got {}", bytes.len()))?;
+            Some(seed)
         }
         None => None,
     };
@@ -224,7 +219,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         expected_uid: None,
         peripheral_mode,
         inject_responses,
-        test_fixed_nonce,
+        test_sign_seed,
     })
 }
 

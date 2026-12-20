@@ -102,4 +102,18 @@ class ChallengeApprovalActivityTest {
 
         assertEquals(EXPECTED_PROMPT_TEXT, activity.lastPromptText)
     }
+
+    @Test
+    fun signed_request_context_is_shown_in_screen_and_prompt() {
+        val payload = "syauth-ctx/1\nservice=sudo\nuser=alice\ntty=/dev/pts/3\ncommand=sudo pacman -Syu".toByteArray()
+        val intent = fixtureIntent().putExtra(EXTRA_CHALLENGE_BYTES, ByteArray(CHALLENGE_HEADER_BYTES) + payload)
+        val activity = Robolectric.buildActivity(ChallengeApprovalActivity::class.java, intent)
+            .create().start().resume().get()
+
+        assertEquals("alex-desktop: sudo for alice\nsudo pacman -Syu\non /dev/pts/3", activity.lastPromptText)
+        val info = activity.buildPromptInfoForTest()
+        assertEquals("alex-desktop: sudo for alice", info.subtitle)
+        assertEquals("sudo pacman -Syu\non /dev/pts/3", info.description)
+        assertTrue("face approval needs an explicit tap after reading the request", info.isConfirmationRequired)
+    }
 }

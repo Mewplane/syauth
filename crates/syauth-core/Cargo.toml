@@ -55,6 +55,8 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 # workspace resolves a single version.
 hkdf = "0.13"
 sha2 = "0.11"
+# `O_NOFOLLOW` for the root-owned trust file reader.
+libc = "0.2"
 
 # S-006 secret storage — Linux kernel keyring backend (primary).
 # Only compiled on Linux because the underlying `keyctl(2)` syscalls do

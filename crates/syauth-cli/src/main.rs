@@ -22,10 +22,11 @@ use syauth_cli::{
     install_pam::{self, InstallOpts, InstallOutcome},
     install_presenced::{self, InstallPresencedOpts, InstallPresencedOutcome},
     list::run_list,
-    pair::{ListOpts, PairOpts, run_pair},
+    pair::{ListOpts, PairOpts, PairingPhase, run_pair},
     pair_backend::BluerPairBackend,
     revoke::{RevokeOpts, run_revoke},
     status::{StatusOpts, run_status},
+    trust::{TrustOpts, UntrustOpts, desktop_user, run_privileged, run_trust, run_untrust},
     uninstall_pam::{self, UninstallOpts, UninstallOutcome},
 };
 use syauth_core::SigningKey;
@@ -49,8 +50,8 @@ const SIGNING_KEY_SECRET_BYTES: usize = 32;
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Pair a phone with this desktop. Runs LE Secure Connections numeric
-    /// comparison followed by the app-level OOB confirmation, then writes
-    /// the bond on `[y/N]` = Y.
+    /// comparison followed by the app-level OOB confirmation, writes the
+    /// bond on `[y/N]` = Y, then runs `sudo syauth trust` for it.
     Pair(PairOpts),
     /// Print the bonds file as TSV: id\tname\tstatus\tcreated_at.
     List(ListOpts),
@@ -58,6 +59,11 @@ enum Cmd {
     /// preserved so the audit trail survives; the PAM module refuses
     /// unlock attempts from revoked peers.
     Revoke(RevokeOpts),
+    /// Allow PAM to accept a bonded phone's signatures for a user. Writes
+    /// the root-owned `/etc/syauth/trusted/<user>`; run with sudo.
+    Trust(TrustOpts),
+    /// Remove a phone from a user's root-owned trust file; run with sudo.
+    Untrust(UntrustOpts),
     /// Print adapter state, advertising state, bond count, and the most
     /// recent unlock outcome. Read-only — never writes to the host.
     Status(StatusOpts),
@@ -110,6 +116,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Cmd::List(opts) => run_list_cli(&opts),
         Cmd::Revoke(opts) => run_revoke_cli(&opts),
         Cmd::Status(opts) => run_status_cli(&opts).await,
+        Cmd::Trust(opts) => Ok(run_trust(&opts, &mut io::stdout().lock())?),
+        Cmd::Untrust(opts) => Ok(run_untrust(&opts, &mut io::stdout().lock())?),
         Cmd::InstallPam(opts) => run_install(&opts),
         Cmd::UninstallPam(opts) => run_uninstall(&opts),
         Cmd::InstallPresenced(opts) => run_install_presenced(&opts),
@@ -129,7 +137,16 @@ async fn run_pair_cli(opts: &PairOpts) -> Result<()> {
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
     let signing_key = SigningKey::from_bytes(&secret);
     let backend = BluerPairBackend::new(&opts.adapter, &signing_key);
-    run_pair(opts, &backend).await?;
+    // `run_pair` stops its stdin reader before it returns, so `sudo` below
+    // reads the password itself.
+    if let PairingPhase::Bonded { peer_id, pubkey } = run_pair(opts, &backend).await? {
+        let bond_dir = opts.bond_dir.to_string_lossy();
+        let pubkey: String = pubkey.iter().map(|b| format!("{b:02x}")).collect();
+        println!("authorizing the phone for PAM; sudo may ask for your password");
+        if !run_privileged(&["trust", "--id", &peer_id, "--pubkey", &pubkey, "--bond-dir", &bond_dir]) {
+            eprintln!("warning: phone {peer_id} is paired but PAM does not trust it yet; pair again with `syauth pair --force`");
+        }
+    }
     Ok(())
 }
 
@@ -137,8 +154,26 @@ fn run_doctor_cli(opts: &DoctorOpts) -> Result<()> {
     run_doctor(opts).map_err(Into::into)
 }
 
+/// Whether the invoking user's root-owned trust file may list `peer_id`. The
+/// file is normally world-readable, so this usually needs no privileges.
+fn may_be_trusted(peer_id: &str) -> bool {
+    let Some(user) = desktop_user() else {
+        return true;
+    };
+    // Only a readable file without the key proves PAM won't accept it.
+    syauth_core::load_trusted(std::path::Path::new(syauth_core::DEFAULT_TRUST_DIR), &user, 0)
+        .map_or(true, |keys| keys.iter().any(|k| k.peer_id() == peer_id))
+}
+
 fn run_revoke_cli(opts: &RevokeOpts) -> Result<()> {
-    run_revoke(opts).map_err(Into::into)
+    run_revoke(opts)?;
+    if may_be_trusted(&opts.id) && !run_privileged(&["untrust", "--id", &opts.id]) {
+        anyhow::bail!(
+            "the bond is revoked, but PAM still trusts the phone; run `sudo syauth untrust --id {}`",
+            opts.id
+        );
+    }
+    Ok(())
 }
 
 async fn run_status_cli(opts: &StatusOpts) -> Result<()> {

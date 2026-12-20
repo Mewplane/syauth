@@ -44,10 +44,9 @@ pub const LENGTH_PREFIX_BYTES: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Request {
-    /// PAM-driven challenge. Daemon issues a fresh nonce to the
-    /// phone, awaits the signed response, replies to the PAM module
-    /// with the verified outcome. S-002 ships only the wire shape;
-    /// S-006 wires the real challenge state machine.
+    /// PAM-driven challenge. The daemon relays exactly this nonce and
+    /// payload to the phone and returns its signature. PAM verifies the
+    /// signature itself, so the daemon is not trusted to grant access.
     Challenge {
         /// Bond identifier for the peer this challenge targets.
         peer_id: String,
@@ -56,6 +55,11 @@ pub enum Request {
         /// byte-string item, not an array of integers).
         #[serde(with = "serde_bytes")]
         nonce: Vec<u8>,
+        /// Encoded [`syauth_core::AuthContext`] the phone displays and
+        /// signs. Absent (empty) from PAM modules older than the request
+        /// context.
+        #[serde(default, with = "serde_bytes")]
+        payload: Vec<u8>,
     },
     /// Operator-driven re-load of the bonds.toml + keys directory.
     /// S-005 implements the side effect; S-002 just sends/decodes.
@@ -343,8 +347,38 @@ mod tests {
         let original = Request::Challenge {
             peer_id: "test-peer".to_string(),
             nonce: TEST_NONCE.to_vec(),
+            payload: b"syauth-ctx/1".to_vec(),
         };
         assert_eq!(round_trip_request(&original), original);
+    }
+
+    /// A PAM module older than the request context sends no `payload`;
+    /// the daemon reads it as an empty payload.
+    #[test]
+    fn request_challenge_without_payload_decodes_as_empty() {
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "kebab-case")]
+        enum LegacyRequest {
+            Challenge {
+                peer_id: String,
+                #[serde(with = "serde_bytes")]
+                nonce: Vec<u8>,
+            },
+        }
+        let encoded = encode_frame(&LegacyRequest::Challenge {
+            peer_id: "test-peer".to_string(),
+            nonce: TEST_NONCE.to_vec(),
+        })
+        .expect("encode succeeds");
+        let decoded: Request = decode_frame(&encoded[LENGTH_PREFIX_BYTES..]).expect("decode succeeds");
+        assert_eq!(
+            decoded,
+            Request::Challenge {
+                peer_id: "test-peer".to_string(),
+                nonce: TEST_NONCE.to_vec(),
+                payload: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -438,6 +472,7 @@ mod tests {
         let original = Request::Challenge {
             peer_id: "peer-a".to_string(),
             nonce: TEST_NONCE.to_vec(),
+            payload: Vec::new(),
         };
         let mut buf: Vec<u8> = Vec::new();
         write_frame_blocking(&mut buf, &original).expect("write_frame_blocking");

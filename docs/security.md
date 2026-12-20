@@ -36,6 +36,13 @@ instead.
 - **Opportunistic over-the-shoulder `sudo` attempts.** An attacker
   who finds your terminal unlocked still needs your phone *and* your
   fingerprint to escalate.
+- **Malware running as your desktop user faking an approval.** The
+  PAM module verifies the phone's signature itself, over a nonce and
+  request description it created, against a phone key in the
+  root-owned `/etc/syauth/trusted/<user>`. Replacing the daemon or
+  editing the bond store under `/var/lib/syauth` can block phone
+  authentication but not complete it. The phone shows the requesting
+  service, terminal, and command before you approve.
 - **Replayed unlock attempts within a session.** Every unlock
   carries a fresh 16-byte nonce, and the PAM module's per-call
   replay cache rejects any frame whose nonce it just admitted.

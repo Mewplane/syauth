@@ -17,7 +17,12 @@
 // where `$short` is the last three octets of the peer's MAC. The
 // hostname comes from `EXTRA_HOSTNAME` (which the service populates
 // from the bond record's `hostName` — never from the incoming frame),
-// pinning the SPEC §9 Q2 guarantee at the activity boundary.
+// pinning the SPEC §9 Q2 guarantee at the activity boundary. When the
+// challenge payload carries the PAM request context
+// ([ChallengeContext]), the screen and the BiometricPrompt show
+// "$hostname: <service> for <user>" followed by the command line and
+// terminal instead. The desktop's PAM module verifies that the
+// signature covers exactly that payload.
 //
 // On Cancel, the activity writes a denied frame back through the
 // same GATT connection by handing the bytes to the
@@ -313,6 +318,7 @@ public class ChallengeApprovalActivity : FragmentActivity() {
     private var resolvedPeerId: String = ""
     private var resolvedHostname: String = ""
     private var resolvedChallenge: ByteArray = ByteArray(0)
+    private var resolvedContext: ChallengeContext? = null
     private var resolvedKeystoreAlias: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -333,9 +339,17 @@ public class ChallengeApprovalActivity : FragmentActivity() {
         resolvedPeerId = peerId
         resolvedHostname = hostname
         resolvedChallenge = intent?.getByteArrayExtra(EXTRA_CHALLENGE_BYTES) ?: ByteArray(0)
+        resolvedContext = ChallengeContext.fromChallenge(resolvedChallenge)
         resolvedKeystoreAlias = intent?.getStringExtra(EXTRA_KEYSTORE_ALIAS).orEmpty()
         val short = shortPeerId(peerId)
-        val promptText = "$hostname is requesting sudo (peer_id $short)"
+        // The desktop's PAM module verifies that the signature covers this
+        // context, so the request shown here is the one that gets approved.
+        val context = resolvedContext
+        val promptText = if (context == null) {
+            "$hostname is requesting sudo (peer_id $short)"
+        } else {
+            listOf("$hostname: ${context.headline()}", context.detail()).filter { it.isNotEmpty() }.joinToString("\n")
+        }
         lastPromptText = promptText
         Log.i(APPROVAL_LOG_TAG, "render peer=$peerId host=$hostname")
         setContent { ApprovalContent(promptText = promptText, onApprove = ::onApproveClicked, onCancel = ::onCancelClicked) }
@@ -363,6 +377,7 @@ public class ChallengeApprovalActivity : FragmentActivity() {
             activity = this,
             peerId = resolvedPeerId,
             hostname = resolvedHostname,
+            context = resolvedContext,
         )
         gate.authenticate(
             resolvedKeystoreAlias,
@@ -397,7 +412,7 @@ public class ChallengeApprovalActivity : FragmentActivity() {
      * observe the prompt info.
      */
     internal fun buildPromptInfoForTest(): BiometricPrompt.PromptInfo =
-        buildPromptInfo(this, resolvedHostname, shortPeerId(resolvedPeerId))
+        buildPromptInfo(this, resolvedHostname, shortPeerId(resolvedPeerId), resolvedContext)
 
     public companion object {
         /**
@@ -452,17 +467,36 @@ internal fun buildPromptInfo(
     activity: Activity,
     hostname: String,
     shortPeerId: String,
+    context: ChallengeContext? = null,
 ): BiometricPrompt.PromptInfo {
     val title = activity.getString(PROMPT_TITLE_RES)
-    val subtitle = activity.getString(PROMPT_SUBTITLE_FMT, hostname, shortPeerId)
+    // The signed request context, when present, is what the desktop
+    // verifies; show it in the prompt itself, which covers the activity.
+    val subtitle = context?.let { "$hostname: ${it.headline()}" }
+        ?: activity.getString(PROMPT_SUBTITLE_FMT, hostname, shortPeerId)
     val negative = activity.getString(PROMPT_NEGATIVE_RES)
     return BiometricPrompt.PromptInfo.Builder()
         .setTitle(title)
         .setSubtitle(subtitle)
+        .apply { context?.detail()?.takeIf { it.isNotEmpty() }?.let(::setDescription) }
         .setAllowedAuthenticators(STRONG_AUTHENTICATOR)
         .setNegativeButtonText(negative)
-        .setConfirmationRequired(false)
+        // Face unlock can authorize as soon as the prompt opens; require an
+        // explicit tap so the user reads the request before signing.
+        .setConfirmationRequired(true)
         .build()
+}
+
+/**
+ * Sign [challenge] only with the [issued] `Signature` this request's prompt
+ * authorized. AndroidX delivers results to the newest prompt's callback, so
+ * a result from a replaced prompt carries another request's authorization
+ * and must not sign this challenge. Returns `null` in that case.
+ */
+internal fun signApprovedChallenge(returned: Signature?, issued: Signature, challenge: ByteArray): ByteArray? {
+    if (returned !== issued) return null
+    issued.update(challenge)
+    return issued.sign()
 }
 
 /**
@@ -497,6 +531,7 @@ internal class AndroidBiometricGate(
     private val activity: FragmentActivity,
     private val peerId: String,
     private val hostname: String,
+    private val context: ChallengeContext? = null,
 ) : BiometricGate {
 
     override fun authenticate(
@@ -539,16 +574,16 @@ internal class AndroidBiometricGate(
         val executor = ContextCompat.getMainExecutor(activity)
         val authCallback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                val sig = result.cryptoObject?.signature
-                if (sig == null) {
-                    callback.onFailed("crypto object missing signature")
-                    return
-                }
                 val bytes = runCatching {
-                    sig.update(challengeBytes)
-                    sig.sign()
+                    signApprovedChallenge(result.cryptoObject?.signature, signature, challengeBytes)
                 }.getOrElse {
                     callback.onFailed("sign failed: ${it.message}")
+                    return
+                }
+                if (bytes == null) {
+                    // Another prompt's result: it did not authorize this
+                    // request, so never sign this challenge with it.
+                    callback.onFailed("biometric result belongs to another request")
                     return
                 }
                 callback.onSucceeded(bytes)
@@ -567,7 +602,7 @@ internal class AndroidBiometricGate(
             }
         }
         val prompt = BiometricPrompt(activity, executor, authCallback)
-        val promptInfo = buildPromptInfo(activity, hostname, shortPeerIdInternal(peerId))
+        val promptInfo = buildPromptInfo(activity, hostname, shortPeerIdInternal(peerId), context)
         prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(signature))
     }
 

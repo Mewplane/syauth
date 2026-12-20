@@ -16,13 +16,13 @@
       title: "One request, one approval", label: "THE UNLOCK EXCHANGE",
       actors: ["terminal", "daemon", "phone"],
       steps: [
-        ["Request", "PAM sends a challenge request to the presence daemon through its Unix socket.", ["terminal", "daemon"], "rpc"],
-        ["Fresh challenge", "The daemon generates a fresh 16-byte nonce and sends a versioned challenge with a 16-byte BLAKE3 MAC over the subscribed BLE link.", ["daemon", "phone"], "challenge"],
-        ["Your approval", "The phone shows the request. You tap Approve, then complete a fresh strong biometric check.", ["phone"], null],
+        ["Request", "PAM creates a fresh 16-byte nonce and a description of the request, and sends both to the presence daemon through its Unix socket.", ["terminal", "daemon"], "rpc"],
+        ["Fresh challenge", "The daemon wraps PAM's nonce and request description in a versioned challenge with a 16-byte BLAKE3 MAC and sends it over the subscribed BLE link.", ["daemon", "phone"], "challenge"],
+        ["Your approval", "The phone shows the computer, service, and command. You tap Approve, then confirm with a fresh strong biometric check.", ["phone"], null],
         ["Keystore signs", "The phone's Ed25519 key signs the challenge body, excluding the MAC. The private key stays in Android Keystore.", ["phone"], null],
         ["Signature returns", "The phone writes the raw 64-byte signature to the desktop's response characteristic.", ["phone", "daemon"], "response"],
-        ["Verify and remember", "The daemon verifies the signature with the bonded phone public key, checks its recent-nonce replay cache, then records the accepted nonce.", ["daemon"], null],
-        ["PAM result", "PAM maps the daemon's result. The calling application's PAM stack decides access and password fallback.", ["daemon", "terminal"], "result"],
+        ["Check and relay", "The daemon checks the signature, records the accepted nonce, and returns the signature to PAM.", ["daemon"], null],
+        ["PAM verifies", "PAM verifies the signature against the phone key in the root-owned trust file and its own nonce and request. The calling application's PAM stack decides access and password fallback.", ["daemon", "terminal"], "result"],
       ],
     },
     pairing: {
@@ -227,7 +227,7 @@
     const daemon = device(scene, "daemon", boxes.daemon, focus.includes("daemon"));
     icon(daemon, "daemon", 16, 47, 30, "sy-gold");
     text(daemon, 54, 59, compact ? "Presence" : "Presence daemon", "sy-svg-body");
-    text(daemon, 16, 94, ["Select bonded peer", "Generate nonce", "Await approval", "Await signature", "Response received", "Check the proof", "reason = ok"][step], "sy-svg-small");
+    text(daemon, 16, 94, ["Forward request", "Relay challenge", "Await approval", "Await signature", "Response received", "Check the proof", "Return signature"][step], "sy-svg-small");
     if (step >= 5) {
       check(daemon, 16, compact ? 121 : 138, "Signature valid", true);
       check(daemon, 16, compact ? 148 : 171, "Nonce unseen", true);
@@ -259,7 +259,7 @@
     for (const [id, d, label, lx, ly, first, number] of routes) {
       const active = flow.steps[step][3] === id;
       const line = channel(scene, id, d, label, lx, ly, step >= first, active, marker, number);
-      if (active) moving = {line, label: id === "challenge" ? "nonce + MAC" : id === "response" ? "signature" : id === "result" ? "ok" : "challenge"};
+      if (active) moving = {line, label: id === "challenge" ? "nonce + MAC" : id === "response" ? "signature" : id === "result" ? "signature" : "challenge"};
     }
     const detailY = compact ? 690 : 397;
     const detailW = compact ? 372 : 870;

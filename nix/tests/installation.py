@@ -44,7 +44,7 @@ with subtest("synthetic signed response traverses real daemon and installed PAM"
     userctl("stop syauth-presenced")
     machine.succeed("@python@/bin/python @fixture@")
     data = json.loads(machine.succeed("cat /root/fixture.json"))
-    daemon = package + "/bin/syauth-presenced --peripheral fake --test-fixed-nonce " + data["nonce"] + " --inject-response " + data["peer"] + ":" + data["signature"]
+    daemon = package + "/bin/syauth-presenced --peripheral fake --test-sign-seed " + data["seed"]
     def inject(command):
         unit = "[Service]\\nExecStart=\\nExecStart=" + command + "\\n"
         alice("mkdir -p ~/.config/systemd/user/syauth-presenced.service.d; printf '%b' " + shlex.quote(unit) + " > ~/.config/systemd/user/syauth-presenced.service.d/vm-fixture.conf")
@@ -52,6 +52,11 @@ with subtest("synthetic signed response traverses real daemon and installed PAM"
         userctl("restart syauth-presenced")
         ready()
     inject(daemon)
+    # The user-owned bond store alone cannot authorize a phone.
+    machine.succeed("mv /etc/syauth/trusted/alice /root/alice.trusted")
+    sudo("wrong-password", False)
+    machine.succeed("journalctl -t pam_syauth --no-pager | grep -q 'reason=untrusted-phone'")
+    machine.succeed("mv /root/alice.trusted /etc/syauth/trusted/alice")
     sudo("wrong-password")
     machine.succeed("grep -q ',ok,' /var/lib/syauth/last.log")
     assert machine.succeed("stat -c '%a %U %G' /var/lib/syauth/last.log").strip() == "600 alice users"
@@ -60,7 +65,7 @@ with subtest("synthetic signed response traverses real daemon and installed PAM"
     bob("cat /var/lib/syauth/bonds.toml", False)
     bob("cat /var/lib/syauth/keys/" + data["peer"] + ".bin", False)
 with subtest("bad signature is rejected before password fallback"):
-    inject(package + "/bin/syauth-presenced --peripheral fake --test-fixed-nonce " + data["nonce"] + " --inject-response " + data["peer"] + ":" + "00" * 64)
+    inject(package + "/bin/syauth-presenced --peripheral fake --inject-response " + data["peer"] + ":" + "00" * 64)
     sudo("wrong-password", False)
     machine.succeed("grep -q 'bad-signature' /var/lib/syauth/last.log")
     sudo("vm-alice-test")

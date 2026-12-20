@@ -6,10 +6,13 @@
 //!
 //! # S-008 state
 //!
-//! `pam_sm_authenticate` is a thin Unix-socket RPC client to the
-//! `syauth-presenced` daemon (SPEC §3 scope item #11). The PAM module
-//! no longer drives BlueZ directly; the daemon owns the GATT + advertise
-//! stack and the heavy crypto. The module's only knob is the
+//! `pam_sm_authenticate` asks the `syauth-presenced` daemon over a
+//! Unix socket to relay a challenge (SPEC §3 scope item #11). The PAM
+//! module no longer drives BlueZ directly; the daemon owns the GATT +
+//! advertise stack. The daemon runs as the desktop user, so the module
+//! creates the nonce and request context itself and accepts only a
+//! signature it verifies against the root-owned trust file for
+//! `PAM_USER` (see [`auth`]). The module's only knob is the
 //! `socket=<path>` libpam argument (SPEC §3 scope item #12). On
 //! socket-missing / connect-refused / write-fail / response-timeout it
 //! returns `PAM_AUTHINFO_UNAVAIL` within ≤ 50 ms (SPEC §4.3
@@ -39,3 +42,4 @@
 pub mod auth;
 pub mod config;
 pub mod entry;
+pub mod request;

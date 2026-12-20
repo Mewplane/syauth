@@ -78,7 +78,7 @@ syauth-presenced = { version = "0.3", path = "../syauth-presenced" }
 # S-016 doctor: `geteuid()` for the `/run/user/<uid>` fallback when
 # `XDG_RUNTIME_DIR` is unset. `nix` already lives in `Cargo.lock`
 # via `syauth-presenced`, so no new transitive surface.
-nix = { version = "0.29", features = ["user"] }
+nix = { version = "0.29", features = ["user", "fs", "poll"] }
 # S-017 status: SIGINT handler for the `--watch` polling loop so a
 # Ctrl-C breaks out of the redraw cadence cleanly without the
 # operator's terminal getting wedged. `signal-hook` is well-maintained
