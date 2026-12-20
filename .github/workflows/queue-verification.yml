@@ -1,0 +1,81 @@
+name: Queue verification
+on:
+  push:
+    branches: ['ci/verify-queue-62ef79a']
+permissions:
+  contents: read
+jobs:
+  android:
+    name: Android AAR, build and unit tests
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ['d81bfe36f21224b3195ec8c4d22d401ca32130ff', 'fc4757e73fe109bd9e74dbbed2713df1fe1d6204']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;28.0.13004108'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - run: NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108" scripts/build_aar.sh
+      - run: scripts/check_android_aar.sh
+      - run: bash ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        working-directory: syauth-android
+  upgrade:
+    name: v0.3.0 Debian package replacement and password fallback
+    runs-on: ubuntu-24.04
+    container: debian:12
+    steps:
+      - run: apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config dbus-daemon libdbus-1-dev libpam0g-dev libbluetooth-dev libssl-dev python3 rpm sudo
+      - uses: actions/checkout@v4
+        with:
+          ref: d81bfe36f21224b3195ec8c4d22d401ca32130ff
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release -p syauth-cli -p syauth-pam -p syauth-presenced
+      - run: scripts/build-linux-packages.sh --version 0.3.0 --arch x86_64 --binaries target/release --output dist
+      - name: Install published Debian package, then replace it with the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL https://github.com/Mewplane/syauth/releases/download/v0.3.0/syauth_0.3.0_amd64.deb -o /tmp/published-syauth.deb
+          echo '1592679254d86f28c333096c89627422163d9bdac299a5162eb8e5e48c992f6a  /tmp/published-syauth.deb' | sha256sum -c
+          apt-get install -y /tmp/published-syauth.deb
+          useradd -m syauth-probe
+          printf '%s\n' 'syauth-probe:known-test-password' | chpasswd
+          echo 'syauth-probe ALL=(root) /usr/bin/true' >/etc/sudoers.d/syauth-probe
+          chmod 0440 /etc/sudoers.d/syauth-probe
+          pam=$(dpkg-query -L syauth | grep '/pam_syauth.so$')
+          test -f "$pam"
+          sed -i "1iauth sufficient $pam" /etc/pam.d/sudo
+          sha256sum /etc/pam.d/sudo >/tmp/pam-before
+          sha256sum "$pam" >/tmp/module-before
+          install -d /var/lib/syauth
+          printf '%s\n' 'upgrade-state-sentinel' >/var/lib/syauth/upgrade-sentinel
+          sha256sum /var/lib/syauth/upgrade-sentinel >/tmp/state-before
+          probe() {
+            if runuser -u syauth-probe -- sh -c 'printf "%s\n" wrong-test-password | sudo -k -S -p "" /usr/bin/true'; then
+              echo 'Wrong password unexpectedly succeeded'; return 1
+            fi
+            runuser -u syauth-probe -- sh -c 'printf "%s\n" known-test-password | sudo -k -S -p "" /usr/bin/true'
+          }
+          probe
+          dpkg -i dist/syauth_0.3.0_amd64.deb
+          sha256sum -c /tmp/pam-before /tmp/state-before
+          if sha256sum -c /tmp/module-before; then echo 'Candidate did not replace the PAM binary'; exit 1; fi
+          ldd "$pam" | tee /tmp/module-loader
+          ! grep -q 'not found' /tmp/module-loader
+          probe
