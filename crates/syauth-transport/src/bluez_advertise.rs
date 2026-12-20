@@ -50,6 +50,15 @@ pub const ADVERTISE_LOCAL_NAME: &str = "syauth";
 /// discoverable flag.
 pub const ADVERTISE_DISCOVERABLE: bool = true;
 
+/// Advertising interval of the unlock advertisement.
+///
+/// Without an interval, Linux advertises every 1.28 s. Android's
+/// `autoConnect=true` background scan then caught the desktop only by
+/// chance: on a Pixel 8 Pro, reconnecting after a dropped link took
+/// 2 s to over a minute. With 60 ms it took 4 s or less, including
+/// service discovery, and 20 ms was not faster.
+pub const ADVERTISE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
+
 // ---------------------------------------------------------------------------
 // BluerAdvertiser — radio-free carrier kept for `PersistentPeripheral`.
 // ---------------------------------------------------------------------------

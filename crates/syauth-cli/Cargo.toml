@@ -104,6 +104,9 @@ insta = "1"
 # production deps; the explicit dev declaration keeps the tests'
 # import surface honest.
 serde_json = "1"
+# Run `syauth pair` against a private BlueZ D-Bus peer, without a radio.
+# Same major as `syauth-presenced`'s transport recovery test.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [lints]
 workspace = true

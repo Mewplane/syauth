@@ -63,7 +63,7 @@ use crate::{
         BOND_KEY_BYTES, PAIR_PUBKEY_LEN, SYAUTH_CHALLENGE_CHAR_UUID, SYAUTH_PAIR_HOST_PUBKEY_CHAR_UUID, SYAUTH_PAIR_PHONE_PUBKEY_CHAR_UUID,
         SYAUTH_PAIR_SERVICE_UUID, SYAUTH_RESPONSE_CHAR_UUID, map_adapter_open_error, session_uuid_for,
     },
-    bluez_advertise::{ADVERTISE_DISCOVERABLE, ADVERTISE_LOCAL_NAME},
+    bluez_advertise::{ADVERTISE_DISCOVERABLE, ADVERTISE_INTERVAL, ADVERTISE_LOCAL_NAME},
     error::TransportError,
 };
 
@@ -659,6 +659,8 @@ impl PersistentPeripheral {
             service_uuids,
             discoverable: Some(ADVERTISE_DISCOVERABLE),
             local_name: Some(ADVERTISE_LOCAL_NAME.to_owned()),
+            min_interval: Some(ADVERTISE_INTERVAL),
+            max_interval: Some(ADVERTISE_INTERVAL),
             ..Default::default()
         }
     }
@@ -1212,6 +1214,8 @@ mod tests {
         let adv = PersistentPeripheral::build_advertisement(uuids);
         assert_eq!(adv.local_name.as_deref(), Some(ADVERTISE_LOCAL_NAME));
         assert_eq!(adv.discoverable, Some(ADVERTISE_DISCOVERABLE));
+        assert_eq!(adv.min_interval, Some(ADVERTISE_INTERVAL));
+        assert_eq!(adv.max_interval, Some(ADVERTISE_INTERVAL));
         let expected: std::collections::BTreeSet<Uuid> = [uuid].into_iter().collect();
         assert_eq!(adv.service_uuids, expected);
     }
