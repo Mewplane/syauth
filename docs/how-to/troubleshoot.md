@@ -40,6 +40,33 @@ If Android reports `host-pubkey read failed status=1`, check that it is running 
 
 If codes differ, cancel. If a picker shows stale entries, inspect the phone's companion-device associations before removing any, then retry with the desktop pairing window open.
 
+## Re-pairing fails after removing the phone
+
+`bluetoothctl remove <phone>` can leave the phone's old identity resolving key (IRK) in BlueZ's storage. The controller then still resolves the phone's private address to its old identity, which `btmon` shows as `Resolved Public` with the old address. Every new pairing fails right after the phone accepts it, with `SMP_DHKEY_CHK_FAIL` in the phone's log.
+
+Remove the stale pairing on both sides:
+
+1. On the phone, open Bluetooth settings and forget the computer.
+2. On the computer, find the adapter address and the phone's identity address:
+
+    ```sh
+    bluetoothctl list
+    bluetoothctl devices
+    ```
+
+3. With BlueZ stopped, delete only that phone's stored pairing and cache entry, then start BlueZ again:
+
+    ```sh
+    sudo systemctl stop bluetooth
+    sudo rm -r /var/lib/bluetooth/<adapter-address>/<phone-address>
+    sudo rm -f /var/lib/bluetooth/<adapter-address>/cache/<phone-address>
+    sudo systemctl start bluetooth
+    ```
+
+4. Pair again with `syauth pair`.
+
+Leave the other entries under `/var/lib/bluetooth` alone. They hold the pairings of your other Bluetooth devices.
+
 ## The biometric prompt fails
 
 The active approval path requires `BIOMETRIC_STRONG`, with no device-PIN fallback. Confirm Android API 33 or later, a supported Ed25519 Keystore, and an enrolled strong biometric. Re-enrollment or changes to secure device settings can invalidate a key; re-pair if the stored alias no longer works.
@@ -51,6 +78,22 @@ StrongBox support for Ed25519 varies. The app retries using Android Keystore wit
 The current response budget is eight seconds. Approve a request you initiated while it is active. A desktop timeout does not send authenticated cancellation to dismiss the phone's screen; a lingering prompt can be stale. Initiate a new request and dismiss the old screen rather than repeatedly approving it.
 
 `bad-signature` or `replay` cannot grant access through syauth. A phone-side Cancel currently sends 64 zero bytes, which the daemon classifies as `bad-signature`. The caller's PAM policy determines whether another module can authenticate afterward; consult [the result table](../reference/protocol.md#results-returned-to-pam).
+
+## The phone's key changed
+
+The phone signs approvals with a key in Android Keystore. Keystore keys are not part of app backups. Restoring the app's data from a backup brings back the pairing but not the key, and changing the phone's biometrics can invalidate the key. Every approval then fails with `bad-signature`.
+
+After three `bad-signature` results in a row with no verified approval in between, `syauth status` prints a warning naming the phone, and `syauth doctor` prints a `phone_key_changed_<peer_id>` line and reports `doctor=warn`. Declining three requests in a row on the phone triggers the same warning, because a Cancel also arrives as `bad-signature`. The count starts again when the daemon restarts.
+
+To recover, revoke the old bond and pair again:
+
+```sh
+syauth list
+syauth revoke --id <peer_id> --reason "phone key lost"
+syauth pair
+```
+
+Copying key material between phones is not supported.
 
 ## Undo a PAM installation
 
@@ -74,8 +117,9 @@ The [repository Bluetooth guide](https://github.com/Mewplane/syauth/blob/master/
 
 Check `syauth status --json` and the service journal. `daemon.state: up` means
 that RPC works. `daemon.transport_ready: true` means the last transport check
-found a powered controller and an active advertisement. Neither confirms that
-the phone is nearby.
+found a powered controller and, while a phone is bonded, an active
+advertisement. With no active bond the daemon advertises nothing and only needs
+a powered controller. Neither confirms that the phone is nearby.
 
 The daemon checks transport every two seconds. Controller removal, missing
 advertising, and advertisement update failures cause a failure exit. The managed

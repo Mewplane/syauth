@@ -7,8 +7,9 @@ Unlocks require approval on the phone for each challenge.
 If Android reports `host-pubkey read failed status=1` while the desktop
 already lists an active peer, update the companion app. Pairing reads the
 desktop key first, then sends the phone key. Sending the phone key commits
-pairing and permits the daemon to replace the pair service with its unlock
-service. Repeating the exchange after that transition uses invalid handles.
+pairing and permits `syauth pair` to close the pair service, after which the
+daemon serves the unlock service for the new bond. Repeating the exchange after
+that transition uses invalid handles.
 
 If `syauth status --json` shows no peers, check `syauth list`: revoked records
 are retained for audit and cannot authenticate. Complete fresh pairing.

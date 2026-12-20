@@ -350,6 +350,22 @@ impl AsyncAdapterProbe for BluerAdapterProbe {
     }
 }
 
+impl BluerAdapterProbe {
+    /// Name and state of BlueZ's default adapter, the one
+    /// `syauth-presenced` opens. `None` when BlueZ or every adapter is
+    /// missing.
+    pub async fn probe_default(&self) -> Option<(String, AdapterState)> {
+        let session = bluer::Session::new().await.ok()?;
+        let adapter = session.default_adapter().await.ok()?;
+        let state = match adapter.is_powered().await {
+            Ok(true) => AdapterState::Powered,
+            Ok(false) => AdapterState::Down,
+            Err(_) => AdapterState::Missing,
+        };
+        Some((adapter.name().to_owned(), state))
+    }
+}
+
 /// Async query of BlueZ. Any failure (BlueZ absent, dbus error, adapter
 /// not in the listed set) folds into `Missing` upstream.
 async fn bluer_probe(adapter_id: &str) -> Result<AdapterState, ()> {
@@ -603,6 +619,9 @@ pub fn write_daemon_section(writer: &mut dyn Write, report: &CliStatusReport) ->
                     short_uuid_hex(&peer.current_session_uuid),
                     peer.in_flight_challenges,
                 )?;
+            }
+            for peer in peers.iter().filter(|p| p.key_changed()) {
+                writeln!(writer, "warning: {}", peer.key_changed_hint())?;
             }
         }
         DaemonProbeState::Down { reason } => {
