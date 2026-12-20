@@ -280,7 +280,7 @@ async fn pair_without_adapter_flag_uses_backend_default_adapter() {
 
     let (phase, out) = drive_pair(&opts, &backend, "").await.expect("default-adapter pair must succeed");
 
-    assert_eq!(phase, PairingPhase::Bonded);
+    assert!(matches!(phase, PairingPhase::Bonded { .. }));
     assert!(
         out.contains(&format!("adapter {MOCK_DEFAULT_ADAPTER} ready")),
         "banner must name the resolved default adapter: {out}"
