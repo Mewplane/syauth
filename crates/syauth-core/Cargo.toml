@@ -37,8 +37,8 @@ blake3 = "1"
 time = { version = "0.3", features = ["serde", "macros", "formatting", "parsing"] }
 # S-004 signing: Ed25519 signatures over `version || nonce || challenge`.
 # `verify_strict` rejects malleable signatures (RFC 8032 §8.4 cofactored
-# verification ambiguity). v2.x is the current RustCrypto release line.
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+# verification ambiguity). v3.x is the current dalek release line.
+ed25519-dalek = { version = "3", default-features = false }
 # S-004 MAC: constant-time byte-slice equality via `ConstantTimeEq`.
 # Defends T-010 (timing side channels) per SPEC §6.
 subtle = { version = "2", default-features = false, features = ["std"] }
