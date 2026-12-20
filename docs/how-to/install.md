@@ -232,7 +232,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Confirm the AAR exists at `crates/syauth-mobile/target/syauth_mobile.aar` before running Gradle. See [release builds](../contributing/releases.md) for the signing workflow.
 
-Open the app and grant the requested Bluetooth and notification permissions. Complete the companion-device and battery-optimization prompts presented by setup. Manufacturer background restrictions can affect delivery even after these grants.
+Open the app and grant the requested Bluetooth and notification permissions. Complete the companion-device prompt presented by setup. If the home screen warns about battery optimization, tap **Allow background use**. Manufacturer background restrictions can affect delivery even after these grants.
 
 ## Pair, then enable one PAM service
 
