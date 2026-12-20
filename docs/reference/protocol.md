@@ -41,7 +41,7 @@ session_uuid = HKDF-SHA256(
 )
 ```
 
-The daemon replaces the advertised UUID set at minute boundaries. It includes each active peer's UUID and a pairing rendezvous UUID derived with an all-zero bond key. Phone scan helpers accept the current and previous minute. The advertised rotating value is not the stable per-bond GATT service UUID.
+The daemon replaces the advertised UUID set at minute boundaries. It includes each active peer's UUID and nothing else; with no active peer it advertises nothing. Only `syauth pair` advertises the pairing rendezvous UUID derived with an all-zero bond key, while its pairing window is open. Phone scan helpers accept the current and previous minute. The advertised rotating value is not the stable per-bond GATT service UUID.
 
 ## Desktop challenge
 
