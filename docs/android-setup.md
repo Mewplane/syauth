@@ -109,9 +109,9 @@ Keystore's Ed25519 support stabilizes on the targeted device range.
 `SyauthCompanionService` is bound by the OS only while the bonded
 peer is observed in BLE range. Without an explicit battery-optimization
 exclusion the OS will doze the app within minutes, and the binding will
-quietly stop being delivered. The setup is one tap from the user once,
-and the app pops the system dialog on first launch (and again after a
-fresh CDM association).
+quietly stop being delivered. The home screen warns while the
+exclusion is missing and offers **Allow background use**, which opens
+the system dialog.
 
 ### Why the deep-link
 
@@ -132,15 +132,15 @@ intent that opens the per-app battery optimization dialog;
 `isIgnoringBatteryOptimizations(context)` returns whether the
 exclusion is already granted.
 
-### When the app should prompt
+### When the app prompts
 
-1. **First launch** — the home screen calls
-   `isIgnoringBatteryOptimizations` and, if false, fires the deep-link
-   immediately.
-2. **After a fresh CDM association** — the pair-complete state
-   transitions to `Bonded`, then the home screen re-runs the check on
-   re-entry. This catches the case where the user accepted CDM but
-   skipped (or revoked) the battery prompt.
+`MainActivity` calls `isIgnoringBatteryOptimizations` on every resume.
+While it returns false, the paired home card shows the warning and the
+**Allow background use** button, which fires the deep-link. The check
+runs on every resume because clearing the app's data drops the
+exclusion, and the warning clears once the user allows background use.
+The manifest declares `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, which the
+system dialog requires.
 
 ### OEM-specific notes
 
