@@ -1,0 +1,32 @@
+name: Stacked Android verification
+on:
+  push:
+    branches: ['ci/verify-stacked-62ef79a']
+permissions:
+  contents: read
+jobs:
+  android:
+    name: Android AAR, build and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 02040cd4e7c7fd61d0761f36636b4ad6ea17f8ec
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;28.0.13004108'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - run: NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108" scripts/build_aar.sh
+      - run: scripts/check_android_aar.sh
+      - run: bash ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        working-directory: syauth-android
