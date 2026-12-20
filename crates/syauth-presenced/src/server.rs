@@ -149,15 +149,6 @@ pub struct ServeConfig {
     /// the `socket_smoke` + `lifecycle_smoke` tests that do not
     /// spin up an orchestrator.
     pub orchestrator: Option<Arc<Orchestrator>>,
-    /// S-008 test seam — when `Some(_)`, the dispatcher calls
-    /// `Orchestrator::issue_challenge_with_nonce` with this fixed
-    /// nonce instead of `issue_challenge` (which generates a
-    /// random nonce). Wired in by the daemon binary's hidden
-    /// `--test-fixed-nonce <hex>` flag so the
-    /// `pam_daemon_integration` test can pre-sign a response
-    /// whose nonce matches what the orchestrator will send.
-    /// Production always `None`.
-    pub test_fixed_nonce: Option<[u8; NONCE_BYTES]>,
     /// Wall-clock time captured at daemon boot. Surfaced in every
     /// `Response::Status` so the `syauth status` client can render
     /// `started_at=<RFC3339>` without a separate probe. `None`
@@ -184,7 +175,6 @@ where
     let expected_uid = config.expected_uid.unwrap_or_else(|| nix::unistd::geteuid().as_raw());
     let reload_tx = config.reload_tx.clone();
     let orchestrator = config.orchestrator.clone();
-    let test_fixed_nonce = config.test_fixed_nonce;
     let started_at = config.started_at.unwrap_or_else(SystemTime::now);
     let semaphore = Arc::new(Semaphore::new(CONCURRENT_ACCEPT_CAP));
     tracing::info!(
@@ -227,7 +217,6 @@ where
                     permit,
                     reload_tx.clone(),
                     orchestrator.clone(),
-                    test_fixed_nonce,
                     started_at,
                 );
             }
@@ -258,7 +247,6 @@ fn spawn_connection(
     permit: OwnedSemaphorePermit,
     reload_tx: Option<mpsc::Sender<ReloadCommand>>,
     orchestrator: Option<Arc<Orchestrator>>,
-    test_fixed_nonce: Option<[u8; NONCE_BYTES]>,
     started_at: SystemTime,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -266,7 +254,7 @@ fn spawn_connection(
         // releases it (even on panic) and unblocks any queued accept
         // waiting on the cap.
         let _permit = permit;
-        if let Err(err) = handle_connection(stream, expected_uid, reload_tx, orchestrator, test_fixed_nonce, started_at).await {
+        if let Err(err) = handle_connection(stream, expected_uid, reload_tx, orchestrator, started_at).await {
             tracing::debug!(error = %err, "connection handler returned with error");
         }
     })
@@ -282,7 +270,6 @@ async fn handle_connection(
     expected_uid: u32,
     reload_tx: Option<mpsc::Sender<ReloadCommand>>,
     orchestrator: Option<Arc<Orchestrator>>,
-    test_fixed_nonce: Option<[u8; NONCE_BYTES]>,
     started_at: SystemTime,
 ) -> Result<(), HandlerError> {
     let creds = getsockopt(&stream, PeerCredentials).map_err(HandlerError::PeerCredentials)?;
@@ -305,17 +292,30 @@ async fn handle_connection(
     }
     let request: Request = read_frame(&mut stream).await?;
     tracing::debug!(?request, "request decoded");
-    let response = dispatch(&request, &reload_tx, orchestrator.as_ref(), test_fixed_nonce, started_at).await;
+    let response = dispatch(&request, &reload_tx, orchestrator.as_ref(), started_at).await;
     write_frame(&mut stream, &response).await?;
     Ok(())
+}
+
+/// Reply to a challenge whose nonce or payload cannot be relayed.
+fn invalid_challenge() -> Response {
+    Response::Challenge {
+        ok: false,
+        signature: None,
+        reason: crate::orchestrator::OUTCOME_REASON_TRANSPORT_ERROR.to_string(),
+    }
 }
 
 /// Dispatcher for the daemon's typed RPC.
 ///
 /// When `orchestrator` is `Some(_)`, `Request::Challenge` routes
-/// through `Orchestrator::issue_challenge(peer_id, DEFAULT_AUTH_TIMEOUT)`
-/// and the typed [`ChallengeOutcome`] maps to the
-/// `Response::Challenge { ok, signature, reason }` wire shape.
+/// through `Orchestrator::relay_challenge(peer_id, nonce, payload,
+/// DEFAULT_AUTH_TIMEOUT)` with the caller's nonce and payload, and the
+/// typed [`ChallengeOutcome`] maps to the
+/// `Response::Challenge { ok, signature, reason }` wire shape. A nonce
+/// of the wrong length or a payload longer than
+/// [`syauth_core::MAX_CONTEXT_LEN`] is answered with
+/// `transport-error` without contacting the phone.
 ///
 /// When `orchestrator` is `None`, the dispatcher preserves the
 /// S-002 stub (`ok=false, signature=None, reason="not-implemented"`)
@@ -332,16 +332,18 @@ async fn dispatch(
     request: &Request,
     reload_tx: &Option<mpsc::Sender<ReloadCommand>>,
     orchestrator: Option<&Arc<Orchestrator>>,
-    test_fixed_nonce: Option<[u8; NONCE_BYTES]>,
     started_at: SystemTime,
 ) -> Response {
     match request {
-        Request::Challenge { peer_id, .. } => match orchestrator {
+        Request::Challenge { peer_id, nonce, payload } => match orchestrator {
             Some(o) => {
-                let outcome = match test_fixed_nonce {
-                    Some(nonce) => o.issue_challenge_with_nonce(peer_id, nonce, DEFAULT_AUTH_TIMEOUT).await,
-                    None => o.issue_challenge(peer_id, DEFAULT_AUTH_TIMEOUT).await,
+                let Ok(nonce) = <[u8; NONCE_BYTES]>::try_from(nonce.as_slice()) else {
+                    return invalid_challenge();
                 };
+                if payload.len() > syauth_core::MAX_CONTEXT_LEN {
+                    return invalid_challenge();
+                }
+                let outcome = o.relay_challenge(peer_id, nonce, payload, DEFAULT_AUTH_TIMEOUT).await;
                 let signature = outcome.signature_bytes();
                 let ok = matches!(outcome, crate::orchestrator::ChallengeOutcome::Ok { .. });
                 Response::Challenge {

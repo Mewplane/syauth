@@ -22,4 +22,5 @@ pub mod pair;
 pub mod pair_backend;
 pub mod revoke;
 pub mod status;
+pub mod trust;
 pub mod uninstall_pam;
